@@ -5,6 +5,7 @@ use std::{
     io,
     path::PathBuf,
     process::{Child, Command, Stdio},
+    sync::{Arc, RwLock},
 };
 
 use crate::sftp::{self, Sftp};
@@ -71,18 +72,21 @@ impl Session {
             }
         });
         let mut cmd = Command::new(&program);
+        // ssh keeps the first value it sees for an option, so the user's go before ours.
+        for option in &opts.options {
+            cmd.arg(format!("-o{option}"));
+        }
         // As sshfs: no X11 or agent forwarding, no port forwards from config, no tty, and
-        // keepalives so a dead link is noticed instead of hanging.
+        // keepalives so a dead link is noticed instead of hanging. A bounded connect so a
+        // reconnect attempt can't stall for minutes.
         cmd.args(["-x", "-a", "-T", "-oClearAllForwardings=yes"])
-            .args(["-oServerAliveInterval=15", "-oServerAliveCountMax=3"]);
+            .args(["-oServerAliveInterval=15", "-oServerAliveCountMax=3"])
+            .arg("-oConnectTimeout=15");
         if let Some(port) = opts.port {
             cmd.arg("-p").arg(port.to_string());
         }
         if opts.verbose {
             cmd.arg("-v");
-        }
-        for option in &opts.options {
-            cmd.arg(format!("-o{option}"));
         }
         // `--` so a destination starting with `-` can't be taken as an option.
         cmd.args(["-s", "--", destination, "sftp"])
@@ -107,6 +111,42 @@ impl Drop for Session {
     fn drop(&mut self) {
         _ = self.child.kill();
         _ = self.child.wait();
+    }
+}
+
+/// The session a mount currently uses, replaced by [Link::reconnect] after it drops. Requests
+/// in flight keep the old session alive until they finish.
+pub struct Link {
+    destination: String,
+    opts: SshOptions,
+    current: RwLock<Arc<Session>>,
+}
+
+impl Link {
+    pub fn new(destination: String, opts: SshOptions, session: Session) -> Self {
+        Link {
+            destination,
+            opts,
+            current: RwLock::new(Arc::new(session)),
+        }
+    }
+
+    /// The session, if it is still connected.
+    pub fn session(&self) -> Option<Arc<Session>> {
+        let session = self.current.read().unwrap().clone();
+        session.sftp.disconnected().is_none().then_some(session)
+    }
+
+    /// Why the session ended, if it has.
+    pub fn down(&self) -> Option<String> {
+        self.current.read().unwrap().sftp.disconnected()
+    }
+
+    /// Opens a new session in place of the current one.
+    pub fn reconnect(&self) -> anyhow::Result<()> {
+        let session = Session::connect(&self.destination, &self.opts)?;
+        *self.current.write().unwrap() = Arc::new(session);
+        Ok(())
     }
 }
 

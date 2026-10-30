@@ -21,7 +21,7 @@ use clap::{Parser, Subcommand};
 use provider::Provider;
 use sftp::{Attrs, FileType, Sftp};
 use sync_root::MountSource;
-use transport::{Remote, Session, SshOptions};
+use transport::{Link, Remote, Session, SshOptions};
 
 /// Access files on any SSH server from Windows Explorer.
 #[derive(Parser)]
@@ -99,6 +99,13 @@ enum Command {
 fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
+        // Output piped into something like `head` that stopped reading.
+        Err(e)
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) =>
+        {
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             eprintln!("lazy-sshfs: {e:#}");
             ExitCode::FAILURE
@@ -192,9 +199,10 @@ fn mount(
     sync_root::ensure_registered(&name, &local, &source)?;
     // M0: without blocking implicit hydration, antivirus scanning our own handles re-downloads
     // files we just freed up.
+    let link = Link::new(remote.destination.clone(), opts.clone(), session);
     let connection = cloud_filter::root::Session::new()
         .block_implicit_hydration()
-        .connect(&local, Provider::new(session, root))
+        .connect(&local, Provider::new(link, root))
         .context("connecting to the sync root")?;
     log!(
         "mounted {} at {} (Ctrl+C to stop)",
@@ -204,16 +212,44 @@ fn mount(
 
     let (tx, rx) = mpsc::channel();
     ctrlc::set_handler(move || _ = tx.send(()))?;
+    // While the connection is down, callbacks fail at once (files not downloaded show
+    // "network unavailable") and this loop reconnects, waiting longer after each failure.
+    let mut delay = RECONNECT_FIRST;
+    let mut next_attempt = Instant::now();
+    let mut down = false;
     loop {
         if rx.recv_timeout(Duration::from_secs(1)).is_ok() {
             log!("stopping; downloaded files stay available offline");
             return Ok(());
         }
-        if let Some(reason) = connection.filter().sftp().disconnected() {
-            bail!("lost the SSH connection ({reason}); run mount again to reconnect");
+        let link = connection.filter().link();
+        let Some(reason) = link.down() else {
+            continue;
+        };
+        if !down {
+            log!("lost the SSH connection ({reason}); reconnecting");
+            down = true;
+        }
+        if Instant::now() < next_attempt {
+            continue;
+        }
+        match link.reconnect() {
+            Ok(()) => {
+                log!("reconnected");
+                down = false;
+                delay = RECONNECT_FIRST;
+            }
+            Err(e) => {
+                log!("!! reconnecting failed: {e:#}; next try in {delay:?}");
+                next_attempt = Instant::now() + delay;
+                delay = (delay * 2).min(RECONNECT_MAX);
+            }
         }
     }
 }
+
+const RECONNECT_FIRST: Duration = Duration::from_secs(2);
+const RECONNECT_MAX: Duration = Duration::from_secs(60);
 
 fn unmount(name: &str) -> anyhow::Result<()> {
     let path = sync_root::unregister(name)?;
@@ -283,21 +319,19 @@ fn ls(sftp: &Sftp, dir: &[u8], long: bool) -> anyhow::Result<()> {
 
 fn stat(sftp: &Sftp, path: &[u8]) -> anyhow::Result<()> {
     let link = sftp.lstat(path)?;
-    println!("{}", show(path));
+    let mut out = io::stdout().lock();
+    writeln!(out, "{}", show(path))?;
     if link.file_type() == FileType::Symlink {
-        println!(
-            "  link:   {} -> {}",
-            describe(&link),
-            show(&sftp.readlink(path)?)
-        );
+        let target = show(&sftp.readlink(path)?);
+        writeln!(out, "  link:   {} -> {target}", describe(&link))?;
         match sftp.stat(path) {
-            Ok(target) => println!("  target: {}", describe(&target)),
-            Err(e) => println!("  target: broken ({e})"),
+            Ok(target) => writeln!(out, "  target: {}", describe(&target))?,
+            Err(e) => writeln!(out, "  target: broken ({e})")?,
         }
     } else {
-        println!("  {}", describe(&link));
+        writeln!(out, "  {}", describe(&link))?;
     }
-    println!("  uid {:?} gid {:?}", link.uid, link.gid);
+    writeln!(out, "  uid {:?} gid {:?}", link.uid, link.gid)?;
     Ok(())
 }
 

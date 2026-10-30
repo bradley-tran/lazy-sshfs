@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use cloud_filter::{
@@ -23,8 +23,8 @@ use cloud_filter::{
 use crate::{
     identity::Identity,
     names,
-    sftp::{self, FileType, Sftp},
-    transport::Session,
+    sftp::{self, Attrs, FileType},
+    transport::{Link, Session},
 };
 
 /// Transfers must be 4 KiB multiples unless they end at end of file.
@@ -33,36 +33,39 @@ const PAGE: u64 = 4096;
 const TRANSFER: usize = 1 << 20;
 /// READ requests kept in flight while hydrating.
 const INFLIGHT: usize = 16;
+/// Symlinked folders followed along one path. Beyond this a link is assumed to loop
+/// (`a/self -> .`), so recursive search or pinning can't run forever.
+const MAX_LINK_DEPTH: u8 = 4;
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 
 pub struct Provider {
-    session: Session,
+    link: Link,
     remote_root: Vec<u8>,
-    pins: PinQueue,
+    worker: Worker,
 }
 
 impl Provider {
-    pub fn new(session: Session, remote_root: Vec<u8>) -> Self {
+    pub fn new(link: Link, remote_root: Vec<u8>) -> Self {
         Provider {
-            session,
+            link,
             remote_root,
-            pins: PinQueue::start(),
+            worker: Worker::start(),
         }
     }
 
-    pub fn sftp(&self) -> &Sftp {
-        &self.session.sftp
+    pub fn link(&self) -> &Link {
+        &self.link
+    }
+
+    /// The live session, or a quick failure while it is down; the main loop reconnects.
+    fn session(&self) -> CResult<Arc<Session>> {
+        self.link
+            .session()
+            .ok_or(CloudErrorKind::NetworkUnavailable)
     }
 
     fn remote_path(&self, identity: &Identity) -> Vec<u8> {
-        let mut path = self.remote_root.clone();
-        if !identity.path.is_empty() {
-            if !path.ends_with(b"/") {
-                path.push(b'/');
-            }
-            path.extend_from_slice(&identity.path);
-        }
-        path
+        join(&self.remote_root, &identity.path)
     }
 
     /// The placeholder's identity; the mount root itself has none.
@@ -78,38 +81,6 @@ impl Provider {
             CloudErrorKind::InvalidRequest
         })
     }
-
-    fn placeholder(
-        &self,
-        dir: &Identity,
-        entry: &sftp::DirEntry,
-        name: &str,
-    ) -> Option<PlaceholderCreateInfo> {
-        let attrs = &entry.attrs;
-        let mtime = attrs.mtime.unwrap_or(0) as u64;
-        let (metadata, size) = match attrs.file_type() {
-            FileType::Dir => (Metadata::directory(), 0),
-            _ => (
-                Metadata::file().size(attrs.size.unwrap_or(0)),
-                attrs.size.unwrap_or(0),
-            ),
-        };
-        let time = |secs: u64| FileTime::from_unix_time(secs as i64).unwrap_or_default();
-        let mut metadata = metadata
-            .created(time(mtime))
-            .written(time(mtime))
-            .changed(time(mtime))
-            .accessed(time(attrs.atime.map_or(mtime, |t| t as u64)));
-        if name.starts_with('.') {
-            metadata = metadata.attributes(FILE_ATTRIBUTE_HIDDEN);
-        }
-        let identity = dir.child(&entry.name, size, mtime);
-        identity.attach(
-            PlaceholderCreateInfo::new(name)
-                .metadata(metadata)
-                .mark_in_sync(),
-        )
-    }
 }
 
 impl SyncFilter for Provider {
@@ -120,56 +91,80 @@ impl SyncFilter for Provider {
         _info: info::FetchPlaceholders,
     ) -> CResult<()> {
         let started = Instant::now();
+        let session = self.session()?;
+        let sftp = &session.sftp;
         let dir = Self::identity(&request)?;
         let remote = self.remote_path(&dir);
-        let mut entries = self.sftp().read_dir(&remote).map_err(|e| {
+        let mut entries = sftp.read_dir(&remote).map_err(|e| {
             log!("!! listing {}: {e}", show(&remote));
             cloud_error(&e)
         })?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
 
-        let local_dir = request.path();
-        let mut seen = HashSet::new();
+        // Symlinks show as what they point to; look all the targets up at once.
+        let links: Vec<_> = entries
+            .iter()
+            .filter(|e| e.attrs.file_type() == FileType::Symlink)
+            .map(|e| join(&remote, &e.name))
+            .collect();
+        let mut targets = sftp.stat_many(&links).into_iter();
+
         let mut skipped = 0;
-        let mut placeholders = Vec::with_capacity(entries.len());
+        let mut shown = Vec::with_capacity(entries.len());
         for entry in &entries {
-            let skip = |why: &dyn std::fmt::Display| {
-                log!("   skipping {}/{}: {why}", show(&remote), show(&entry.name));
+            let mut skip = |why: &dyn std::fmt::Display| {
+                log!("   skipping {}: {why}", show(&join(&remote, &entry.name)));
+                skipped += 1;
             };
-            let name = match names::windows_name(&entry.name) {
-                Ok(name) => name,
-                Err(why) => {
-                    skip(&why);
-                    skipped += 1;
-                    continue;
-                }
-            };
-            match entry.attrs.file_type() {
-                FileType::File | FileType::Dir => {}
-                FileType::Symlink => {
-                    skip(&"symlinks are not supported yet");
-                    skipped += 1;
-                    continue;
-                }
+            let (attrs, via_link) = match entry.attrs.file_type() {
+                FileType::File | FileType::Dir => (entry.attrs.clone(), false),
+                FileType::Symlink => match targets.next().expect("one STAT per symlink") {
+                    Ok(target) => (target, true),
+                    Err(e) => {
+                        skip(&format_args!("broken symlink ({e})"));
+                        continue;
+                    }
+                },
                 FileType::Other | FileType::Unknown => {
                     skip(&"not a regular file or directory");
-                    skipped += 1;
                     continue;
                 }
+            };
+            match attrs.file_type() {
+                FileType::Dir if via_link && dir.links >= MAX_LINK_DEPTH => {
+                    skip(&"too many symlinked folders deep, probably a loop");
+                    continue;
+                }
+                FileType::File | FileType::Dir => shown.push((entry, attrs, via_link)),
+                _ => skip(&"symlink to something that is not a file or directory"),
             }
-            // Windows names are case-insensitive: the first of `README` and `readme` wins.
-            if !seen.insert(name.to_uppercase()) {
-                skip(&"differs only in case from another entry");
-                skipped += 1;
-                continue;
+        }
+
+        let names = names::unique(
+            &shown
+                .iter()
+                .map(|(entry, ..)| names::windows_name(&entry.name))
+                .collect::<Vec<_>>(),
+        );
+        let local_dir = request.path();
+        let mut placeholders = Vec::with_capacity(shown.len());
+        for ((entry, attrs, via_link), name) in shown.iter().zip(&names) {
+            if *String::from_utf8_lossy(&entry.name) != **name {
+                log!("   showing {} as {name}", show(&join(&remote, &entry.name)));
             }
             if local_dir.join(name).exists() {
                 continue;
             }
-            match self.placeholder(&dir, entry, name) {
+            let is_dir = attrs.file_type() == FileType::Dir;
+            let size = if is_dir { 0 } else { attrs.size.unwrap_or(0) };
+            let identity = dir.child(&entry.name, size, mtime(attrs), is_dir && *via_link);
+            match placeholder(name, attrs, &identity) {
                 Some(placeholder) => placeholders.push(placeholder),
                 None => {
-                    skip(&"path too long to store in a placeholder");
+                    log!(
+                        "   skipping {}: path too long to store",
+                        show(&join(&remote, &entry.name))
+                    );
                     skipped += 1;
                 }
             }
@@ -206,20 +201,49 @@ impl SyncFilter for Provider {
         info: info::FetchData,
     ) -> CResult<()> {
         let started = Instant::now();
+        let session = self.session()?;
+        let sftp = &session.sftp;
         let identity = Self::identity(&request)?;
         let remote = self.remote_path(&identity);
+
+        // Serving a file that changed since its placeholder was made would mix old and new
+        // content, or not match the size Windows expects. Refuse, and fix the placeholder so
+        // the next open gets the new version.
+        let attrs = sftp.stat(&remote).map_err(|e| {
+            if e.is_not_found() {
+                log!("{} is gone from the server; removing it", show(&remote));
+                self.worker.push(Task::Remove(request.path()));
+            } else {
+                log!("!! stat {}: {e}", show(&remote));
+            }
+            cloud_error(&e)
+        })?;
+        let now = (attrs.size.unwrap_or(0), mtime(&attrs));
+        if now != (identity.size, identity.mtime) {
+            log!(
+                "{} changed on the server ({} -> {} bytes); refreshing it, open it again",
+                show(&remote),
+                identity.size,
+                now.0
+            );
+            self.worker.push(Task::Refresh {
+                path: request.path(),
+                identity: Identity {
+                    size: now.0,
+                    mtime: now.1,
+                    ..identity
+                },
+                attrs,
+            });
+            return Err(CloudErrorKind::Unsuccessful);
+        }
+
         let size = request.file_size();
         let required = info.required_file_range();
         let start = required.start / PAGE * PAGE;
         let end = required.end.div_ceil(PAGE).saturating_mul(PAGE).min(size);
-
-        let sftp = self.sftp();
         let handle = sftp.open_read(&remote).map_err(|e| {
-            if e.is_not_found() {
-                log!("!! {} is gone from the server", show(&remote));
-            } else {
-                log!("!! opening {}: {e}", show(&remote));
-            }
+            log!("!! opening {}: {e}", show(&remote));
             cloud_error(&e)
         })?;
         let mut buf = Vec::with_capacity(TRANSFER + sftp.read_len() as usize);
@@ -287,7 +311,9 @@ impl SyncFilter for Provider {
     }
 
     fn delete(&self, request: Request, ticket: ticket::Delete, info: info::Delete) -> CResult<()> {
-        if info.is_undelete() {
+        // Undeletes, and our own removal of files gone from the server, go through.
+        let ours = request.try_process().map(|p| p.id()) == Some(std::process::id());
+        if info.is_undelete() || ours {
             return ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful);
         }
         log!(
@@ -312,7 +338,9 @@ impl SyncFilter for Provider {
 
     fn state_changed(&self, event: StateWatchEvent) {
         match event {
-            StateWatchEvent::Changed(paths) => paths.into_iter().for_each(|p| self.pins.push(p)),
+            StateWatchEvent::Changed(paths) => paths
+                .into_iter()
+                .for_each(|p| self.worker.push(Task::Pin(p))),
             StateWatchEvent::Stopped(e) => {
                 log!("!! attribute watcher stopped, pin changes are no longer seen: {e}")
             }
@@ -320,34 +348,103 @@ impl SyncFilter for Provider {
     }
 }
 
-/// Pin changes, handled one at a time off the callback threads. Windows reports each change
-/// two or three times, and dehydrating the same file concurrently fails, so repeats of a path
-/// still waiting in the queue are dropped.
-struct PinQueue {
-    tx: mpsc::Sender<PathBuf>,
-    queued: Arc<Mutex<HashSet<PathBuf>>>,
+fn placeholder(name: &str, attrs: &Attrs, identity: &Identity) -> Option<PlaceholderCreateInfo> {
+    let info = PlaceholderCreateInfo::new(name)
+        .metadata(metadata(attrs, name.starts_with('.')))
+        .mark_in_sync();
+    identity.attach(info)
 }
 
-impl PinQueue {
+fn metadata(attrs: &Attrs, hidden: bool) -> Metadata {
+    let mtime = mtime(attrs);
+    let time = |secs: u64| FileTime::from_unix_time(secs as i64).unwrap_or_default();
+    let metadata = match attrs.file_type() {
+        FileType::Dir => Metadata::directory(),
+        _ => Metadata::file().size(attrs.size.unwrap_or(0)),
+    }
+    .created(time(mtime))
+    .written(time(mtime))
+    .changed(time(mtime))
+    .accessed(time(attrs.atime.map_or(mtime, |t| t as u64)));
+    if hidden {
+        metadata.attributes(FILE_ATTRIBUTE_HIDDEN)
+    } else {
+        metadata
+    }
+}
+
+fn mtime(attrs: &Attrs) -> u64 {
+    attrs.mtime.unwrap_or(0) as u64
+}
+
+/// Work that must not run on a callback thread, done one task at a time.
+enum Task {
+    /// A placeholder's attributes changed; act on its pin state.
+    Pin(PathBuf),
+    /// The file changed on the server: give the placeholder the new size and identity, and
+    /// drop the stale data.
+    Refresh {
+        path: PathBuf,
+        identity: Identity,
+        attrs: Attrs,
+    },
+    /// The file is gone from the server.
+    Remove(PathBuf),
+}
+
+impl Task {
+    /// Tasks with the same key do the same work.
+    fn key(&self) -> (u8, PathBuf) {
+        match self {
+            Task::Pin(path) => (0, path.clone()),
+            Task::Refresh { path, .. } => (1, path.clone()),
+            Task::Remove(path) => (2, path.clone()),
+        }
+    }
+}
+
+/// Windows reports each pin change two or three times, and a file that changed on the server
+/// fails every open until it is refreshed, so a task whose twin is still waiting in the queue
+/// is dropped.
+struct Worker {
+    tx: mpsc::Sender<Task>,
+    queued: Arc<Mutex<HashSet<(u8, PathBuf)>>>,
+}
+
+impl Worker {
     fn start() -> Self {
-        let (tx, rx) = mpsc::channel::<PathBuf>();
+        let (tx, rx) = mpsc::channel::<Task>();
         let queued = Arc::new(Mutex::new(HashSet::new()));
         let worker_queued = queued.clone();
         thread::Builder::new()
-            .name("pins".into())
+            .name("placeholders".into())
             .spawn(move || {
-                for path in rx {
-                    worker_queued.lock().unwrap().remove(&path);
-                    apply_pin_state(&path);
+                for task in rx {
+                    let key = task.key();
+                    match task {
+                        // Forget pins before acting: a change made meanwhile must be seen.
+                        Task::Pin(path) => {
+                            worker_queued.lock().unwrap().remove(&key);
+                            apply_pin_state(&path);
+                        }
+                        // Forget the rest after: repeats while it runs are the same work.
+                        Task::Refresh {
+                            path,
+                            identity,
+                            attrs,
+                        } => refresh(&path, &identity, &attrs),
+                        Task::Remove(path) => remove(&path),
+                    }
+                    worker_queued.lock().unwrap().remove(&key);
                 }
             })
-            .expect("spawning the pin worker");
-        PinQueue { tx, queued }
+            .expect("spawning the placeholder worker");
+        Worker { tx, queued }
     }
 
-    fn push(&self, path: PathBuf) {
-        if self.queued.lock().unwrap().insert(path.clone()) {
-            _ = self.tx.send(path);
+    fn push(&self, task: Task) {
+        if self.queued.lock().unwrap().insert(task.key()) {
+            _ = self.tx.send(task);
         }
     }
 }
@@ -388,7 +485,8 @@ fn apply_pin_state(path: &Path) {
     }
 }
 
-/// Lists (and so populates) a pinned folder and hydrates everything in it.
+/// Lists (and so populates) a pinned folder and hydrates everything in it. Symlink loops end
+/// at [MAX_LINK_DEPTH], where listing stops showing deeper links.
 fn hydrate_tree(dir: &Path) {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -400,6 +498,50 @@ fn hydrate_tree(dir: &Path) {
             hydrate_tree(&path);
         } else if let Err(e) = Placeholder::open(&path).and_then(|mut p| p.hydrate(..)) {
             log!("!! keeping {} on this device: {e}", path.display());
+        }
+    }
+}
+
+fn refresh(path: &Path, identity: &Identity, attrs: &Attrs) {
+    let Some(blob) = identity.encode() else {
+        return;
+    };
+    let hidden = path
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+    // Like freeing up space, this needs an exclusive handle; with a shared one the update
+    // fails with "the handle is invalid".
+    retry("refreshing", path, || {
+        OpenOptions::new()
+            .write_access()
+            .exclusive()
+            .open(path)?
+            .update(
+                UpdateOptions::default()
+                    .metadata(metadata(attrs, hidden))
+                    .blob(&blob)
+                    .dehydrate()
+                    .mark_in_sync(),
+                None,
+            )?;
+        Ok(())
+    });
+}
+
+fn remove(path: &Path) {
+    retry("removing", path, || Ok(fs::remove_file(path)?));
+}
+
+/// Placeholder changes fail while an app still has the file open; try for a few seconds.
+fn retry(what: &str, path: &Path, mut f: impl FnMut() -> anyhow::Result<()>) {
+    const ATTEMPTS: u32 = 5;
+    for attempt in 1..=ATTEMPTS {
+        match f() {
+            Ok(()) => return log!("done {what} {}", path.display()),
+            Err(e) if attempt == ATTEMPTS => {
+                return log!("!! {what} {} failed: {e:#}", path.display());
+            }
+            Err(_) => thread::sleep(Duration::from_secs(2)),
         }
     }
 }
@@ -418,6 +560,18 @@ fn process(request: &Request) -> String {
         .and_then(|p| p.path())
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "unknown process".into())
+}
+
+/// `dir/name`, or `dir` when `name` is empty.
+fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut path = dir.to_vec();
+    if !name.is_empty() {
+        if !path.ends_with(b"/") {
+            path.push(b'/');
+        }
+        path.extend_from_slice(name);
+    }
+    path
 }
 
 fn show(bytes: &[u8]) -> String {

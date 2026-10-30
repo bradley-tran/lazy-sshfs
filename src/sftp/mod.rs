@@ -201,6 +201,18 @@ impl Sftp {
         self.call_attrs(FXP_LSTAT, path)
     }
 
+    /// STATs many paths with all the requests in flight at once, one result per path.
+    pub fn stat_many(&self, paths: &[Vec<u8>]) -> Vec<Result<Attrs>> {
+        let waiters: Vec<_> = paths
+            .iter()
+            .map(|path| self.send(FXP_STAT, |w| _ = w.bytes(path)))
+            .collect();
+        waiters
+            .into_iter()
+            .map(|rx| rx.and_then(|rx| self.wait(rx)).and_then(parse_attrs))
+            .collect()
+    }
+
     pub fn readlink(&self, path: &[u8]) -> Result<Vec<u8>> {
         let mut names = self.call_name(FXP_READLINK, path)?;
         names
@@ -320,13 +332,9 @@ impl Sftp {
     }
 
     fn call_attrs(&self, packet_type: u8, path: &[u8]) -> Result<Attrs> {
-        let (reply_type, body) = self.wait(self.send(packet_type, |w| {
+        parse_attrs(self.wait(self.send(packet_type, |w| {
             w.bytes(path);
-        })?)?;
-        if reply_type != FXP_ATTRS {
-            return Err(unexpected(reply_type, &body, "ATTRS"));
-        }
-        Attrs::parse(&mut PacketReader::new(&body))
+        })?)?)
     }
 
     fn call_handle(&self, rx: Waiter) -> Result<Handle> {
@@ -437,6 +445,13 @@ fn parse_data((packet_type, body): Reply) -> Result<Option<Vec<u8>>> {
         },
         _ => Err(unexpected(packet_type, &body, "DATA")),
     }
+}
+
+fn parse_attrs((packet_type, body): Reply) -> Result<Attrs> {
+    if packet_type != FXP_ATTRS {
+        return Err(unexpected(packet_type, &body, "ATTRS"));
+    }
+    Attrs::parse(&mut PacketReader::new(&body))
 }
 
 fn parse_name((packet_type, body): Reply) -> Result<Vec<DirEntry>> {

@@ -22,6 +22,13 @@ The mount goes to `%USERPROFILE%\LazySSHFS\<name>`; `--name` and `--dir` overrid
   you mount again.
 - Opening a large file downloads all of it before the app can read it (antivirus scans it on
   open), with Explorer's progress shown meanwhile.
+- Symlinks show as the file or folder they point to. Broken links, sockets and FIFOs are left
+  out.
+- Names Windows cannot hold are shown with look-alike characters, as in Cygwin and WSL: `a:b`
+  appears as `a?b` with a private-use `?`, `CON` as `CO?`. Names that differ only in case get
+  numbered: `README`, `Readme (2)`, `readme (3)`.
+- If the SSH connection drops, the mount reconnects by itself; meanwhile, files not yet
+  downloaded fail to open.
 
 ## Known issues
 
@@ -30,8 +37,11 @@ The mount goes to `%USERPROFILE%\LazySSHFS\<name>`; `--name` and `--dir` overrid
 - **No thumbnails until a file has been opened once**, because Explorer does not download
   files to draw them.
 - **Folder sizes in Properties count only folders already opened.**
-- **Symlinks, and names Windows cannot hold** (`a:b`, `CON`, trailing dots, names differing only
-  in case), are not shown yet.
+- **A file changed on the server fails to open once.** The first open notices the change and
+  fails; the placeholder is then updated, and opening it again gets the new version.
+- **Files already downloaded keep their old content** when they change on the server, and
+  folders already opened don't show files added later. "Free up space" on a file makes its
+  next open fetch the current version.
 
 - **Host-key confirmation input is hidden.** When ssh asks "Are you sure you want to continue
   connecting (yes/no/[fingerprint])?" for a new host, what you type is not echoed. Typing `yes`

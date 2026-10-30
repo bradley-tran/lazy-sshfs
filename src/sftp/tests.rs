@@ -140,6 +140,17 @@ impl FakeServer {
                     handles.remove(req.bytes().unwrap());
                     status(FX_OK)
                 }
+                FXP_STAT => match self.files.get(req.bytes().unwrap()) {
+                    Some(data) => {
+                        let mut p = PacketWriter::new(FXP_ATTRS);
+                        p.u32(id)
+                            .u32(0x1 | 0x4)
+                            .u64(data.len() as u64)
+                            .u32(0o100644);
+                        p
+                    }
+                    None => status(FX_NO_SUCH_FILE),
+                },
                 _ => status(8), // OP_UNSUPPORTED
             };
             if send(reply).is_err() {
@@ -233,6 +244,19 @@ fn lists_a_directory_across_batches() {
     assert_eq!(entries.len(), 11);
     assert_eq!(entries[0].name, b"caf\xe9"); // Latin-1 name survives untouched
     assert_eq!(entries[0].attrs.file_type(), FileType::File);
+}
+
+#[test]
+fn stat_many_answers_each_path() {
+    let sftp = FakeServer::default()
+        .with_file("/a", pattern(3))
+        .with_file("/b", pattern(5))
+        .start();
+    let paths = ["/a", "/missing", "/b"].map(|p| p.as_bytes().to_vec());
+    let results = sftp.stat_many(&paths);
+    assert_eq!(results[0].as_ref().unwrap().size, Some(3));
+    assert!(results[1].as_ref().unwrap_err().is_not_found());
+    assert_eq!(results[2].as_ref().unwrap().size, Some(5));
 }
 
 #[test]
