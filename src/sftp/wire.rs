@@ -174,7 +174,10 @@ mod tests {
         w.u32(7).bytes(b"handle").u64(1 << 40).u32(32768);
         let packet = w.finish();
 
-        assert_eq!(u32::from_be_bytes(packet[..4].try_into().unwrap()) as usize, packet.len() - 4);
+        assert_eq!(
+            u32::from_be_bytes(packet[..4].try_into().unwrap()) as usize,
+            packet.len() - 4
+        );
         assert_eq!(packet[4], FXP_READ);
         let mut r = PacketReader::new(&packet[5..]);
         assert_eq!(r.u32().unwrap(), 7);
@@ -216,7 +219,13 @@ mod tests {
 
     #[test]
     fn file_types_from_mode_bits() {
-        let of = |mode| Attrs { permissions: Some(mode), ..Default::default() }.file_type();
+        let of = |mode| {
+            Attrs {
+                permissions: Some(mode),
+                ..Default::default()
+            }
+            .file_type()
+        };
         assert_eq!(of(0o040755), FileType::Dir);
         assert_eq!(of(0o120777), FileType::Symlink);
         assert_eq!(of(0o140755), FileType::Other); // socket

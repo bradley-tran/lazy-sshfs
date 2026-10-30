@@ -19,8 +19,8 @@ use std::{
     thread,
 };
 
-pub use wire::{Attrs, FileType};
 use wire::*;
+pub use wire::{Attrs, FileType};
 
 /// Largest packet accepted from the server; OpenSSH caps its own at 256 KiB.
 const MAX_PACKET: usize = 1 << 20;
@@ -33,7 +33,10 @@ const MAX_READ_LEN: u32 = 256 * 1024;
 pub enum Error {
     Io(io::Error),
     /// The server answered with a failure status.
-    Status { code: u32, message: String },
+    Status {
+        code: u32,
+        message: String,
+    },
     /// The server sent something this client cannot make sense of.
     Protocol(String),
     /// The connection is gone; every pending and later request fails with this.
@@ -106,12 +109,16 @@ impl Sftp {
 
         let (packet_type, body) = read_packet(&mut reader)?;
         if packet_type != FXP_VERSION {
-            return Err(Error::Protocol(format!("expected VERSION, got packet type {packet_type}")));
+            return Err(Error::Protocol(format!(
+                "expected VERSION, got packet type {packet_type}"
+            )));
         }
         let mut r = PacketReader::new(&body);
         let version = r.u32()?;
         if version != 3 {
-            return Err(Error::Protocol(format!("server speaks SFTP version {version}, need 3")));
+            return Err(Error::Protocol(format!(
+                "server speaks SFTP version {version}, need 3"
+            )));
         }
         let mut extensions = HashMap::new();
         while !r.is_empty() {
@@ -121,7 +128,10 @@ impl Sftp {
 
         let inner = Arc::new(Inner {
             writer: Mutex::new(Box::new(writer)),
-            pending: Mutex::new(Pending { waiters: HashMap::new(), closed: None }),
+            pending: Mutex::new(Pending {
+                waiters: HashMap::new(),
+                closed: None,
+            }),
             next_id: AtomicU32::new(1),
         });
         let reader_inner = inner.clone();
@@ -129,7 +139,11 @@ impl Sftp {
             .name("sftp-reader".into())
             .spawn(move || reader_loop(reader, &reader_inner))?;
 
-        let mut sftp = Sftp { inner, extensions, read_len: DEFAULT_READ_LEN };
+        let mut sftp = Sftp {
+            inner,
+            extensions,
+            read_len: DEFAULT_READ_LEN,
+        };
         if sftp.extensions.contains_key("limits@openssh.com") {
             let limits = sftp.limits()?;
             if limits.max_read_len > 0 {
@@ -146,7 +160,10 @@ impl Sftp {
 
     pub fn realpath(&self, path: &[u8]) -> Result<Vec<u8>> {
         let mut names = self.call_name(FXP_REALPATH, path)?;
-        names.pop().map(|e| e.name).ok_or_else(|| Error::Protocol("empty REALPATH reply".into()))
+        names
+            .pop()
+            .map(|e| e.name)
+            .ok_or_else(|| Error::Protocol("empty REALPATH reply".into()))
     }
 
     pub fn stat(&self, path: &[u8]) -> Result<Attrs> {
@@ -159,7 +176,10 @@ impl Sftp {
 
     pub fn readlink(&self, path: &[u8]) -> Result<Vec<u8>> {
         let mut names = self.call_name(FXP_READLINK, path)?;
-        names.pop().map(|e| e.name).ok_or_else(|| Error::Protocol("empty READLINK reply".into()))
+        names
+            .pop()
+            .map(|e| e.name)
+            .ok_or_else(|| Error::Protocol("empty READLINK reply".into()))
     }
 
     /// Lists a directory, without `.` and `..`.
@@ -318,7 +338,8 @@ impl Sftp {
     }
 
     fn wait(&self, rx: Waiter) -> Result<Reply> {
-        rx.recv().unwrap_or_else(|_| Err(Error::Disconnected("reader thread stopped".into())))
+        rx.recv()
+            .unwrap_or_else(|_| Err(Error::Disconnected("reader thread stopped".into())))
     }
 }
 
@@ -383,7 +404,9 @@ fn parse_data((packet_type, body): Reply) -> Result<Option<Vec<u8>>> {
         FXP_STATUS => match status_error(&body)? {
             Some(Error::Status { code: FX_EOF, .. }) => Ok(None),
             Some(e) => Err(e),
-            None => Err(Error::Protocol("READ answered with OK status and no data".into())),
+            None => Err(Error::Protocol(
+                "READ answered with OK status and no data".into(),
+            )),
         },
         _ => Err(unexpected(packet_type, &body, "DATA")),
     }
@@ -413,7 +436,10 @@ fn status_error(body: &[u8]) -> Result<Option<Error>> {
         return Ok(None);
     }
     // Some servers omit the message and language fields.
-    let message = r.bytes().map(|m| String::from_utf8_lossy(m).into_owned()).unwrap_or_default();
+    let message = r
+        .bytes()
+        .map(|m| String::from_utf8_lossy(m).into_owned())
+        .unwrap_or_default();
     Ok(Some(Error::Status { code, message }))
 }
 
@@ -427,7 +453,9 @@ fn unexpected(packet_type: u8, body: &[u8], expected: &str) -> Error {
             Err(e) => return e,
         }
     }
-    Error::Protocol(format!("expected {expected}, got packet type {packet_type}"))
+    Error::Protocol(format!(
+        "expected {expected}, got packet type {packet_type}"
+    ))
 }
 
 #[cfg(test)]

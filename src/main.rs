@@ -99,27 +99,43 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     let path = if remote.path.starts_with('/') {
         remote.path.as_bytes().to_vec()
     } else {
-        let home = sftp.realpath(b".").context("resolving the login directory")?;
-        if remote.path.is_empty() { home } else { join(&home, remote.path.as_bytes()) }
+        let home = sftp
+            .realpath(b".")
+            .context("resolving the login directory")?;
+        if remote.path.is_empty() {
+            home
+        } else {
+            join(&home, remote.path.as_bytes())
+        }
     };
 
     match cli.command {
         Command::Ls { long, .. } => ls(sftp, &path, long),
         Command::Stat { .. } => stat(sftp, &path),
-        Command::Cat { offset, len, discard, inflight, .. } => {
-            cat(sftp, &path, offset, len, discard, inflight)
-        }
+        Command::Cat {
+            offset,
+            len,
+            discard,
+            inflight,
+            ..
+        } => cat(sftp, &path, offset, len, discard, inflight),
     }
 }
 
 fn ls(sftp: &Sftp, dir: &[u8], long: bool) -> anyhow::Result<()> {
-    let mut entries = sftp.read_dir(dir).with_context(|| format!("listing {}", show(dir)))?;
+    let mut entries = sftp
+        .read_dir(dir)
+        .with_context(|| format!("listing {}", show(dir)))?;
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     let mut out = BufWriter::new(io::stdout().lock());
     for entry in entries {
         let name = show(&entry.name);
         if !long {
-            let slash = if entry.attrs.file_type() == FileType::Dir { "/" } else { "" };
+            let slash = if entry.attrs.file_type() == FileType::Dir {
+                "/"
+            } else {
+                ""
+            };
             writeln!(out, "{name}{slash}")?;
             continue;
         }
@@ -140,7 +156,11 @@ fn stat(sftp: &Sftp, path: &[u8]) -> anyhow::Result<()> {
     let link = sftp.lstat(path)?;
     println!("{}", show(path));
     if link.file_type() == FileType::Symlink {
-        println!("  link:   {} -> {}", describe(&link), show(&sftp.readlink(path)?));
+        println!(
+            "  link:   {} -> {}",
+            describe(&link),
+            show(&sftp.readlink(path)?)
+        );
         match sftp.stat(path) {
             Ok(target) => println!("  target: {}", describe(&target)),
             Err(e) => println!("  target: broken ({e})"),
@@ -160,13 +180,17 @@ fn cat(
     discard: bool,
     inflight: usize,
 ) -> anyhow::Result<()> {
-    let attrs = sftp.stat(path).with_context(|| format!("stat {}", show(path)))?;
+    let attrs = sftp
+        .stat(path)
+        .with_context(|| format!("stat {}", show(path)))?;
     if attrs.file_type() == FileType::Dir {
         bail!("{} is a directory", show(path));
     }
     let size = attrs.size.context("server did not report a size")?;
     let end = len.map_or(size, |len| offset.saturating_add(len).min(size));
-    let handle = sftp.open_read(path).with_context(|| format!("opening {}", show(path)))?;
+    let handle = sftp
+        .open_read(path)
+        .with_context(|| format!("opening {}", show(path)))?;
 
     let started = Instant::now();
     let mut out = BufWriter::with_capacity(1 << 20, io::stdout().lock());
@@ -204,7 +228,13 @@ fn describe(attrs: &Attrs) -> String {
     };
     let mode = attrs.permissions.map_or("?????????".into(), |p| {
         (0..9)
-            .map(|i| if p & (0o400 >> i) != 0 { b"rwx"[i % 3] as char } else { '-' })
+            .map(|i| {
+                if p & (0o400 >> i) != 0 {
+                    b"rwx"[i % 3] as char
+                } else {
+                    '-'
+                }
+            })
             .collect::<String>()
     });
     let size = attrs.size.map_or("?".into(), |s| s.to_string());

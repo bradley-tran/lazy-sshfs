@@ -36,7 +36,10 @@ impl Remote {
         if destination.is_empty() || destination.ends_with('@') {
             return Err(format!("no host in {spec:?}"));
         }
-        Ok(Remote { destination: destination.to_string(), path: path.to_string() })
+        Ok(Remote {
+            destination: destination.to_string(),
+            path: path.to_string(),
+        })
     }
 }
 
@@ -61,7 +64,11 @@ impl Session {
     pub fn connect(destination: &str, opts: &SshOptions) -> anyhow::Result<Self> {
         let program = opts.program.clone().unwrap_or_else(|| {
             let system = PathBuf::from(SYSTEM_SSH);
-            if system.exists() { system } else { PathBuf::from("ssh") }
+            if system.exists() {
+                system
+            } else {
+                PathBuf::from("ssh")
+            }
         });
         let mut cmd = Command::new(&program);
         // As sshfs: no X11 or agent forwarding, no port forwards from config, no tty, and
@@ -84,9 +91,9 @@ impl Session {
             // ssh's prompts and errors go straight to the user's console.
             .stderr(Stdio::inherit());
 
-        let mut child = cmd.spawn().map_err(|e| {
-            anyhow::anyhow!("starting {}: {e}", program.display())
-        })?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("starting {}: {e}", program.display()))?;
         let stdout = child.stdout.take().expect("stdout is piped");
         let stdin = child.stdin.take().expect("stdin is piped");
         match Sftp::new(stdout, stdin) {
@@ -128,7 +135,10 @@ mod tests {
     fn parses_remote_specs() {
         assert_eq!(parse("Dev"), ("Dev".into(), "".into()));
         assert_eq!(parse("Dev:/etc"), ("Dev".into(), "/etc".into()));
-        assert_eq!(parse("me@host:rel/dir"), ("me@host".into(), "rel/dir".into()));
+        assert_eq!(
+            parse("me@host:rel/dir"),
+            ("me@host".into(), "rel/dir".into())
+        );
         assert_eq!(parse("host:"), ("host".into(), "".into()));
         assert_eq!(parse("[::1]:/tmp"), ("[::1]".into(), "/tmp".into()));
         assert_eq!(parse("me@[fe80::1]"), ("me@[fe80::1]".into(), "".into()));

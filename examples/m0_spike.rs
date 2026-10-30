@@ -19,20 +19,20 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::{mpsc, Mutex, OnceLock},
+    sync::{Mutex, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
 use cloud_filter::{
     error::{CResult, CloudErrorKind},
-    filter::{info, ticket, Request, StateWatchEvent, SyncFilter},
+    filter::{Request, StateWatchEvent, SyncFilter, info, ticket},
     metadata::Metadata,
     placeholder::{OpenOptions, PinState, Placeholder, ReadType, UpdateOptions},
     placeholder_create_info::PlaceholderCreateInfo,
     root::{
-        active_roots, HydrationType, PopulationType, SecurityId, Session, SyncRootId,
-        SyncRootIdBuilder, SyncRootInfo,
+        HydrationType, PopulationType, SecurityId, Session, SyncRootId, SyncRootIdBuilder,
+        SyncRootInfo, active_roots,
     },
     utility::{FileTime, WriteAt},
 };
@@ -61,7 +61,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let (positional, flags): (Vec<String>, Vec<String>) = {
         let rest = &args[1.min(args.len())..];
-        let split = rest.iter().position(|a| a.starts_with("--")).unwrap_or(rest.len());
+        let split = rest
+            .iter()
+            .position(|a| a.starts_with("--"))
+            .unwrap_or(rest.len());
         (rest[..split].to_vec(), rest[split..].to_vec())
     };
     let opts = Opts::parse(&flags);
@@ -106,7 +109,11 @@ impl Opts {
         };
         let mut it = args.iter();
         while let Some(arg) = it.next() {
-            let mut value = || it.next().cloned().unwrap_or_else(|| panic!("{arg} needs a value"));
+            let mut value = || {
+                it.next()
+                    .cloned()
+                    .unwrap_or_else(|| panic!("{arg} needs a value"))
+            };
             match arg.as_str() {
                 "--root" => opts.root = PathBuf::from(value()),
                 "--hydration" => {
@@ -170,7 +177,11 @@ fn run(opts: &Opts) -> Res<()> {
                 .with_allow_pinning(true)
                 .with_path(&opts.root)?,
         )?;
-        log!("registered {} ({:?} hydration)", opts.root.display(), opts.hydration);
+        log!(
+            "registered {} ({:?} hydration)",
+            opts.root.display(),
+            opts.hydration
+        );
     }
 
     let filter = FakeProvider {
@@ -185,7 +196,10 @@ fn run(opts: &Opts) -> Res<()> {
         session = session.block_implicit_hydration();
     }
     let connection = session.connect(&opts.root, filter)?;
-    log!("connected; browse {} in Explorer, Ctrl+C to stop", opts.root.display());
+    log!(
+        "connected; browse {} in Explorer, Ctrl+C to stop",
+        opts.root.display()
+    );
 
     let (tx, rx) = mpsc::channel();
     ctrlc::set_handler(move || _ = tx.send(()))?;
@@ -201,7 +215,10 @@ fn run(opts: &Opts) -> Res<()> {
 fn verify(opts: &Opts) -> Res<()> {
     let big = opts.root.join(BIG_FILE);
     let size = fs::metadata(&big)?.len();
-    log!("{BIG_FILE}: {size} bytes, on disk before reads: {}", on_disk(&big));
+    log!(
+        "{BIG_FILE}: {size} bytes, on disk before reads: {}",
+        on_disk(&big)
+    );
 
     let mut file = fs::File::open(&big)?;
     let mut buf = vec![0u8; 64 * 1024];
@@ -222,7 +239,10 @@ fn verify(opts: &Opts) -> Res<()> {
     let medium = opts.root.join(MEDIUM_FILE);
     let t = Instant::now();
     let data = fs::read(&medium)?;
-    let bad = data.iter().enumerate().position(|(i, &b)| b != pattern_byte(i as u64));
+    let bad = data
+        .iter()
+        .enumerate()
+        .position(|(i, &b)| b != pattern_byte(i as u64));
     log!(
         "{MEDIUM_FILE}: read {} bytes in {:?}: {}",
         data.len(),
@@ -277,13 +297,21 @@ fn probe(opts: &Opts, args: &[String]) -> Res<()> {
 
     let t = Instant::now();
     let mut file = fs::File::open(&full)?;
-    log!("open took {:?}; after open: {}", t.elapsed(), on_disk(&full));
+    log!(
+        "open took {:?}; after open: {}",
+        t.elapsed(),
+        on_disk(&full)
+    );
 
     let t = Instant::now();
     let mut buf = vec![0u8; len];
     file.seek(SeekFrom::Start(offset))?;
     let n = file.read(&mut buf)?;
-    log!("read {n} bytes at {offset} in {:?}; after read: {}", t.elapsed(), on_disk(&full));
+    log!(
+        "read {n} bytes at {offset} in {:?}; after read: {}",
+        t.elapsed(),
+        on_disk(&full)
+    );
     Ok(())
 }
 
@@ -298,7 +326,10 @@ fn on_disk(path: &Path) -> String {
         Ok(ranges) => {
             let total: u64 = ranges.iter().map(|r| r.end - r.start).sum();
             let shown: Vec<_> = ranges.iter().take(4).collect();
-            format!("{total} bytes on disk in {} ranges {shown:?}, pin {pin:?}", ranges.len())
+            format!(
+                "{total} bytes on disk in {} ranges {shown:?}, pin {pin:?}",
+                ranges.len()
+            )
         }
         Err(e) => format!("range info failed: {e}"),
     }
@@ -334,9 +365,9 @@ impl FakeProvider {
         let full = request.path().to_string_lossy().into_owned();
         let root = self.root.to_string_lossy();
         match full.get(..root.len()) {
-            Some(prefix) if prefix.eq_ignore_ascii_case(&root) => {
-                full[root.len()..].trim_start_matches('\\').replace('\\', "/")
-            }
+            Some(prefix) if prefix.eq_ignore_ascii_case(&root) => full[root.len()..]
+                .trim_start_matches('\\')
+                .replace('\\', "/"),
             _ => {
                 log!("  !! path outside the sync root: {full}");
                 full
@@ -407,7 +438,9 @@ impl SyncFilter for FakeProvider {
         }
 
         let mut stats = self.stats.lock().unwrap();
-        let entry = stats.entry(process.rsplit_once('(').unwrap().0.to_string()).or_default();
+        let entry = stats
+            .entry(process.rsplit_once('(').unwrap().0.to_string())
+            .or_default();
         entry.0 += 1;
         entry.1 += end - start;
         Ok(())
@@ -451,7 +484,11 @@ impl SyncFilter for FakeProvider {
                 !exists
             })
             .map(|(name, node)| {
-                let child = if path.is_empty() { name.clone() } else { format!("{path}/{name}") };
+                let child = if path.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{path}/{name}")
+                };
                 placeholder(name, &child, node)
             })
             .collect();
@@ -460,7 +497,10 @@ impl SyncFilter for FakeProvider {
             log!("  !! transfer placeholders failed: {e}");
             return Err(CloudErrorKind::Unsuccessful);
         }
-        let failed: Vec<_> = placeholders.iter().filter_map(|p| p.result().err()).collect();
+        let failed: Vec<_> = placeholders
+            .iter()
+            .filter_map(|p| p.result().err())
+            .collect();
         log!(
             "  -> {} placeholders ({skipped} already present, {} failed) in {:?}",
             placeholders.len(),
@@ -479,13 +519,21 @@ impl SyncFilter for FakeProvider {
 
     fn opened(&self, request: Request, _info: info::Opened) {
         if self.verbose {
-            log!("opened {} by {}", self.remote_path(&request), process_label(&request));
+            log!(
+                "opened {} by {}",
+                self.remote_path(&request),
+                process_label(&request)
+            );
         }
     }
 
     fn closed(&self, request: Request, _info: info::Closed) {
         if self.verbose {
-            log!("closed {} by {}", self.remote_path(&request), process_label(&request));
+            log!(
+                "closed {} by {}",
+                self.remote_path(&request),
+                process_label(&request)
+            );
         }
     }
 
@@ -620,7 +668,9 @@ impl Content {
 
     fn fill(&self, offset: u64, buf: &mut [u8]) {
         match self {
-            Content::Bytes(b) => buf.copy_from_slice(&b[offset as usize..offset as usize + buf.len()]),
+            Content::Bytes(b) => {
+                buf.copy_from_slice(&b[offset as usize..offset as usize + buf.len()])
+            }
             Content::Pattern(_) => {
                 for (i, byte) in buf.iter_mut().enumerate() {
                     *byte = pattern_byte(offset + i as u64);
@@ -637,10 +687,12 @@ fn pattern_byte(offset: u64) -> u8 {
 
 impl Node {
     fn lookup(&self, path: &str) -> Option<&Node> {
-        path.split('/').filter(|s| !s.is_empty()).try_fold(self, |node, part| match node {
-            Node::Dir(children) => children.get(part),
-            Node::File(_) => None,
-        })
+        path.split('/')
+            .filter(|s| !s.is_empty())
+            .try_fold(self, |node, part| match node {
+                Node::Dir(children) => children.get(part),
+                Node::File(_) => None,
+            })
     }
 }
 
@@ -653,10 +705,20 @@ fn fake_tree() -> Node {
     }
 
     let images = (0..24)
-        .map(|i| (format!("img-{i:02}.bmp"), Node::File(Content::Bytes(bmp(i)))))
+        .map(|i| {
+            (
+                format!("img-{i:02}.bmp"),
+                Node::File(Content::Bytes(bmp(i))),
+            )
+        })
         .collect();
     let many = (0..5000)
-        .map(|i| (format!("file-{i:04}.txt"), text(&format!("file number {i}\n"))))
+        .map(|i| {
+            (
+                format!("file-{i:04}.txt"),
+                text(&format!("file number {i}\n")),
+            )
+        })
         .collect();
     let mut deep = dir([("leaf.txt".into(), text("you found the bottom\n"))]);
     for name in ["f", "e", "d", "c", "b"] {
@@ -666,13 +728,25 @@ fn fake_tree() -> Node {
     exe[..2].copy_from_slice(b"MZ");
 
     dir([
-        ("README.txt".into(), text("Fake tree served by the lazy-sshfs M0 spike.\n")),
-        (".hidden-config".into(), text("dotfiles should show up hidden\n")),
+        (
+            "README.txt".into(),
+            text("Fake tree served by the lazy-sshfs M0 spike.\n"),
+        ),
+        (
+            ".hidden-config".into(),
+            text("dotfiles should show up hidden\n"),
+        ),
         (
             "docs".into(),
             dir([
-                ("notes.md".into(), text("# Notes\n\nOpen me in the preview pane.\n")),
-                ("todo.txt".into(), text("- check thumbnails\n- check Defender\n")),
+                (
+                    "notes.md".into(),
+                    text("# Notes\n\nOpen me in the preview pane.\n"),
+                ),
+                (
+                    "todo.txt".into(),
+                    text("- check thumbnails\n- check Defender\n"),
+                ),
             ]),
         ),
         ("images".into(), Node::Dir(images)),
@@ -680,12 +754,21 @@ fn fake_tree() -> Node {
         (
             "big".into(),
             dir([
-                ("large-1GiB.bin".into(), Node::File(Content::Pattern(1 << 30))),
-                ("medium-50MiB.bin".into(), Node::File(Content::Pattern(50 << 20))),
+                (
+                    "large-1GiB.bin".into(),
+                    Node::File(Content::Pattern(1 << 30)),
+                ),
+                (
+                    "medium-50MiB.bin".into(),
+                    Node::File(Content::Pattern(50 << 20)),
+                ),
             ]),
         ),
         ("deep".into(), dir([("a".into(), deep)])),
-        ("bin".into(), dir([("tool.exe".into(), Node::File(Content::Bytes(exe)))])),
+        (
+            "bin".into(),
+            dir([("tool.exe".into(), Node::File(Content::Bytes(exe)))]),
+        ),
         ("empty".into(), Node::Dir(BTreeMap::new())),
     ])
 }
@@ -704,7 +787,11 @@ fn bmp(i: u32) -> Vec<u8> {
     for v in [0, pixels, 2835, 2835, 0, 0] {
         out.extend_from_slice(&v.to_le_bytes());
     }
-    let (r, g, b) = ((i * 97 % 256) as u8, (i * 53 % 256) as u8, (i * 211 % 256) as u8);
+    let (r, g, b) = (
+        (i * 97 % 256) as u8,
+        (i * 53 % 256) as u8,
+        (i * 211 % 256) as u8,
+    );
     for _ in 0..W * W {
         out.extend_from_slice(&[b, g, r]);
     }
