@@ -1,0 +1,14 @@
+[package]
+name = "lazy-sshfs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.104"
+chrono = { version = "0.4.45", default-features = false, features = ["alloc"] }
+clap = { version = "4.6.7", features = ["derive"] }
+# crates.io 0.0.6 lags main (state-watcher panic fixes, newer placeholder API); pin a main commit.
+cloud-filter = { git = "https://github.com/ho-229/cloud-filter-rs", rev = "971c5bb5a09226438fb6eb75c365b68947e01831" }
+
+[dev-dependencies]
+ctrlc = "3.5.2"
