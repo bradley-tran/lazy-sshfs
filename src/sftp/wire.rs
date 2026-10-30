@@ -23,8 +23,8 @@ pub const FXP_EXTENDED_REPLY: u8 = 201;
 
 pub const FX_OK: u32 = 0;
 pub const FX_EOF: u32 = 1;
-#[cfg(test)]
 pub const FX_NO_SUCH_FILE: u32 = 2;
+pub const FX_PERMISSION_DENIED: u32 = 3;
 
 pub const FXF_READ: u32 = 0x1;
 

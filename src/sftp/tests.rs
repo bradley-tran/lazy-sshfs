@@ -238,17 +238,7 @@ fn lists_a_directory_across_batches() {
 #[test]
 fn missing_file_is_not_found() {
     let sftp = FakeServer::default().start();
-    let err = sftp.open_read(b"/nope").unwrap_err();
-    assert!(
-        matches!(
-            err,
-            Error::Status {
-                code: FX_NO_SUCH_FILE,
-                ..
-            }
-        ),
-        "{err}"
-    );
+    assert!(sftp.open_read(b"/nope").unwrap_err().is_not_found());
 }
 
 #[test]
@@ -265,4 +255,5 @@ fn hang_up_fails_pending_and_later_requests() {
         Err(Error::Disconnected(_))
     ));
     assert!(matches!(sftp.open_read(b"/f"), Err(Error::Disconnected(_))));
+    assert!(sftp.disconnected().is_some());
 }

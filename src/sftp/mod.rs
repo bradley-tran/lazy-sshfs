@@ -43,6 +43,28 @@ pub enum Error {
     Disconnected(String),
 }
 
+impl Error {
+    pub fn is_not_found(&self) -> bool {
+        matches!(
+            self,
+            Error::Status {
+                code: FX_NO_SUCH_FILE,
+                ..
+            }
+        )
+    }
+
+    pub fn is_permission_denied(&self) -> bool {
+        matches!(
+            self,
+            Error::Status {
+                code: FX_PERMISSION_DENIED,
+                ..
+            }
+        )
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -156,6 +178,11 @@ impl Sftp {
     /// Bytes asked for per READ request.
     pub fn read_len(&self) -> u32 {
         self.read_len
+    }
+
+    /// Why the connection ended, once it has.
+    pub fn disconnected(&self) -> Option<String> {
+        self.inner.pending.lock().unwrap().closed.clone()
     }
 
     pub fn realpath(&self, path: &[u8]) -> Result<Vec<u8>> {
