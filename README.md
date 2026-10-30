@@ -8,13 +8,24 @@ Windows 11 only. Mounts are read-only for now.
 
 ```
 lazy-sshfs mount myserver:/srv/data    # until Ctrl+C; appears in Explorer's navigation pane
-lazy-sshfs list                        # registered mounts
+lazy-sshfs mount myserver              # later: mounts the saved mount again
+lazy-sshfs refresh myserver            # pick up server changes (while it runs)
+lazy-sshfs list                        # mounts, and whether they are running
 lazy-sshfs unmount myserver            # removes the mount and deletes its local folder
 ```
 
 `myserver` can be anything `ssh` accepts, including `~/.ssh/config` aliases and `user@host`.
 The mount goes to `%USERPROFILE%\LazySSHFS\<name>`; `--name` and `--dir` override that.
 `ls`, `stat` and `cat` work on a remote path directly, without mounting.
+
+A mount is saved with its options (`-p`, `-o`, `--ssh`, `--dir`, `--refresh-every`) in
+`%LOCALAPPDATA%\lazy-sshfs\mounts.toml`, so its name is enough next time; options given again
+replace the saved ones. Each mount logs to `%LOCALAPPDATA%\lazy-sshfs\logs\<name>.log`. Only
+one copy of a mount runs at a time.
+
+`refresh` re-lists the folders already opened and adds, updates and removes files to match
+the server; `--refresh-every <SECS>` does it on a timer. Folders never opened are not
+touched, and files you changed locally are kept, not overwritten.
 
 - Folders are listed when first opened and files are downloaded when first read. Right-click
   offers "Free up space" and "Always keep on this device".
@@ -39,9 +50,9 @@ The mount goes to `%USERPROFILE%\LazySSHFS\<name>`; `--name` and `--dir` overrid
 - **Folder sizes in Properties count only folders already opened.**
 - **A file changed on the server fails to open once.** The first open notices the change and
   fails; the placeholder is then updated, and opening it again gets the new version.
-- **Files already downloaded keep their old content** when they change on the server, and
-  folders already opened don't show files added later. "Free up space" on a file makes its
-  next open fetch the current version.
+- **Server changes show up only after a refresh.** Until `refresh` (or `--refresh-every`),
+  files already downloaded keep their old content and opened folders don't show new files.
+- **Local edits are kept but never uploaded**, since mounts are read-only.
 
 - **Host-key confirmation input is hidden.** When ssh asks "Are you sure you want to continue
   connecting (yes/no/[fingerprint])?" for a new host, what you type is not echoed. Typing `yes`

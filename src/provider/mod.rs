@@ -2,6 +2,8 @@
 //!
 //! Read-only: listing and hydration come from the server; deletes and renames are refused.
 
+mod refresh;
+
 use std::{
     collections::HashSet,
     fs,
@@ -11,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::Context;
 use cloud_filter::{
     error::{CResult, CloudErrorKind},
     filter::{Request, StateWatchEvent, SyncFilter, info, ticket},
@@ -23,7 +26,7 @@ use cloud_filter::{
 use crate::{
     identity::Identity,
     names,
-    sftp::{self, Attrs, FileType},
+    sftp::{self, Attrs, FileType, Sftp},
     transport::{Link, Session},
 };
 
@@ -41,14 +44,16 @@ const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 pub struct Provider {
     link: Link,
     remote_root: Vec<u8>,
+    local_root: PathBuf,
     worker: Worker,
 }
 
 impl Provider {
-    pub fn new(link: Link, remote_root: Vec<u8>) -> Self {
+    pub fn new(link: Link, remote_root: Vec<u8>, local_root: PathBuf) -> Self {
         Provider {
             link,
             remote_root,
+            local_root,
             worker: Worker::start(),
         }
     }
@@ -81,24 +86,17 @@ impl Provider {
             CloudErrorKind::InvalidRequest
         })
     }
-}
 
-impl SyncFilter for Provider {
-    fn fetch_placeholders(
+    /// What the remote folder holds, as Explorer will show it: symlinks resolved, special files
+    /// left out, names made representable and unique. Also returns how many were left out.
+    fn remote_children(
         &self,
-        request: Request,
-        ticket: ticket::FetchPlaceholders,
-        _info: info::FetchPlaceholders,
-    ) -> CResult<()> {
-        let started = Instant::now();
-        let session = self.session()?;
-        let sftp = &session.sftp;
-        let dir = Self::identity(&request)?;
-        let remote = self.remote_path(&dir);
-        let mut entries = sftp.read_dir(&remote).map_err(|e| {
-            log!("!! listing {}: {e}", show(&remote));
-            cloud_error(&e)
-        })?;
+        sftp: &Sftp,
+        dir: &Identity,
+        log_names: bool,
+    ) -> sftp::Result<(Vec<Child>, usize)> {
+        let remote = self.remote_path(dir);
+        let mut entries = sftp.read_dir(&remote)?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
 
         // Symlinks show as what they point to; look all the targets up at once.
@@ -113,7 +111,9 @@ impl SyncFilter for Provider {
         let mut shown = Vec::with_capacity(entries.len());
         for entry in &entries {
             let mut skip = |why: &dyn std::fmt::Display| {
-                log!("   skipping {}: {why}", show(&join(&remote, &entry.name)));
+                if log_names {
+                    log!("   skipping {}: {why}", show(&join(&remote, &entry.name)));
+                }
                 skipped += 1;
             };
             let (attrs, via_link) = match entry.attrs.file_type() {
@@ -130,46 +130,94 @@ impl SyncFilter for Provider {
                     continue;
                 }
             };
+            let is_dir = attrs.file_type() == FileType::Dir;
             match attrs.file_type() {
                 FileType::Dir if via_link && dir.links >= MAX_LINK_DEPTH => {
                     skip(&"too many symlinked folders deep, probably a loop");
                     continue;
                 }
-                FileType::File | FileType::Dir => shown.push((entry, attrs, via_link)),
-                _ => skip(&"symlink to something that is not a file or directory"),
+                FileType::File | FileType::Dir => {}
+                _ => {
+                    skip(&"symlink to something that is not a file or directory");
+                    continue;
+                }
             }
+            let size = if is_dir { 0 } else { attrs.size.unwrap_or(0) };
+            let identity = dir.child(&entry.name, size, mtime(&attrs), is_dir && via_link);
+            if identity.encode().is_none() {
+                skip(&"path too long to store");
+                continue;
+            }
+            shown.push((&entry.name, attrs, identity));
         }
 
         let names = names::unique(
             &shown
                 .iter()
-                .map(|(entry, ..)| names::windows_name(&entry.name))
+                .map(|(name, ..)| names::windows_name(name))
                 .collect::<Vec<_>>(),
         );
-        let local_dir = request.path();
-        let mut placeholders = Vec::with_capacity(shown.len());
-        for ((entry, attrs, via_link), name) in shown.iter().zip(&names) {
-            if *String::from_utf8_lossy(&entry.name) != **name {
-                log!("   showing {} as {name}", show(&join(&remote, &entry.name)));
-            }
-            if local_dir.join(name).exists() {
-                continue;
-            }
-            let is_dir = attrs.file_type() == FileType::Dir;
-            let size = if is_dir { 0 } else { attrs.size.unwrap_or(0) };
-            let identity = dir.child(&entry.name, size, mtime(attrs), is_dir && *via_link);
-            match placeholder(name, attrs, &identity) {
-                Some(placeholder) => placeholders.push(placeholder),
-                None => {
-                    log!(
-                        "   skipping {}: path too long to store",
-                        show(&join(&remote, &entry.name))
-                    );
-                    skipped += 1;
+        let children = shown
+            .into_iter()
+            .zip(names)
+            .map(|((remote_name, attrs, identity), name)| {
+                if log_names && *String::from_utf8_lossy(remote_name) != *name {
+                    log!("   showing {} as {name}", show(&join(&remote, remote_name)));
                 }
-            }
-        }
+                Child {
+                    name,
+                    attrs,
+                    identity,
+                }
+            })
+            .collect();
+        Ok((children, skipped))
+    }
+}
 
+/// One entry of a remote folder, as shown locally.
+struct Child {
+    /// The name in Explorer.
+    name: String,
+    /// The entry's attributes, or its target's for a symlink.
+    attrs: Attrs,
+    identity: Identity,
+}
+
+impl Child {
+    fn is_dir(&self) -> bool {
+        self.attrs.file_type() == FileType::Dir
+    }
+
+    fn placeholder(&self) -> Option<PlaceholderCreateInfo> {
+        placeholder(&self.name, &self.attrs, &self.identity)
+    }
+}
+
+impl SyncFilter for Provider {
+    fn fetch_placeholders(
+        &self,
+        request: Request,
+        ticket: ticket::FetchPlaceholders,
+        _info: info::FetchPlaceholders,
+    ) -> CResult<()> {
+        let started = Instant::now();
+        let session = self.session()?;
+        let dir = Self::identity(&request)?;
+        let remote = self.remote_path(&dir);
+        let (children, skipped) = self
+            .remote_children(&session.sftp, &dir, true)
+            .map_err(|e| {
+                log!("!! listing {}: {e}", show(&remote));
+                cloud_error(&e)
+            })?;
+
+        let local_dir = request.path();
+        let mut placeholders: Vec<_> = children
+            .iter()
+            .filter(|child| !local_dir.join(&child.name).exists())
+            .filter_map(Child::placeholder)
+            .collect();
         ticket
             .pass_with_placeholder(&mut placeholders)
             .map_err(|e| {
@@ -503,29 +551,35 @@ fn hydrate_tree(dir: &Path) {
 }
 
 fn refresh(path: &Path, identity: &Identity, attrs: &Attrs) {
-    let Some(blob) = identity.encode() else {
-        return;
-    };
+    if retry("refreshing", path, || {
+        update_placeholder(path, identity, attrs)
+    }) {
+        apply_pin_state(path); // a pinned file must be downloaded again
+    }
+}
+
+/// Gives a file placeholder new metadata and identity and drops its data, so the next read
+/// fetches the current version.
+fn update_placeholder(path: &Path, identity: &Identity, attrs: &Attrs) -> anyhow::Result<()> {
+    let blob = identity.encode().context("path too long to store")?;
     let hidden = path
         .file_name()
         .is_some_and(|n| n.to_string_lossy().starts_with('.'));
     // Like freeing up space, this needs an exclusive handle; with a shared one the update
     // fails with "the handle is invalid".
-    retry("refreshing", path, || {
-        OpenOptions::new()
-            .write_access()
-            .exclusive()
-            .open(path)?
-            .update(
-                UpdateOptions::default()
-                    .metadata(metadata(attrs, hidden))
-                    .blob(&blob)
-                    .dehydrate()
-                    .mark_in_sync(),
-                None,
-            )?;
-        Ok(())
-    });
+    OpenOptions::new()
+        .write_access()
+        .exclusive()
+        .open(path)?
+        .update(
+            UpdateOptions::default()
+                .metadata(metadata(attrs, hidden))
+                .blob(&blob)
+                .dehydrate()
+                .mark_in_sync(),
+            None,
+        )?;
+    Ok(())
 }
 
 fn remove(path: &Path) {
@@ -533,17 +587,22 @@ fn remove(path: &Path) {
 }
 
 /// Placeholder changes fail while an app still has the file open; try for a few seconds.
-fn retry(what: &str, path: &Path, mut f: impl FnMut() -> anyhow::Result<()>) {
+/// True if it worked.
+fn retry(what: &str, path: &Path, mut f: impl FnMut() -> anyhow::Result<()>) -> bool {
     const ATTEMPTS: u32 = 5;
     for attempt in 1..=ATTEMPTS {
         match f() {
-            Ok(()) => return log!("done {what} {}", path.display()),
+            Ok(()) => {
+                log!("done {what} {}", path.display());
+                return true;
+            }
             Err(e) if attempt == ATTEMPTS => {
-                return log!("!! {what} {} failed: {e:#}", path.display());
+                log!("!! {what} {} failed: {e:#}", path.display());
             }
             Err(_) => thread::sleep(Duration::from_secs(2)),
         }
     }
+    false
 }
 
 fn cloud_error(e: &sftp::Error) -> CloudErrorKind {

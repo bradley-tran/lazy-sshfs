@@ -1,6 +1,8 @@
 #[macro_use]
 mod logging;
+mod config;
 mod identity;
+mod mounts;
 mod names;
 mod provider;
 mod sftp;
@@ -11,17 +13,15 @@ use std::{
     io::{self, BufWriter, Write},
     path::PathBuf,
     process::ExitCode,
-    sync::mpsc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 
-use provider::Provider;
+use mounts::MountArgs;
 use sftp::{Attrs, FileType, Sftp};
-use sync_root::MountSource;
-use transport::{Link, Remote, Session, SshOptions};
+use transport::{Remote, Session, SshOptions};
 
 /// Access files on any SSH server from Windows Explorer.
 #[derive(Parser)]
@@ -50,20 +50,28 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Show a remote directory in Explorer until Ctrl+C. Files download when opened.
+    ///
+    /// The mount is saved: next time `mount <name>` is enough. Options given again (-p, -o,
+    /// --ssh, --dir, --refresh-every) replace the saved ones.
     Mount {
-        /// [user@]host[:path]
-        remote: String,
-        /// Mount name (default: the host).
+        /// A saved mount's name, or [user@]host[:path] for a new one.
+        target: String,
+        /// Name for a new mount (default: the host).
         #[arg(long)]
         name: Option<String>,
         /// Local folder (default: %USERPROFILE%\LazySSHFS\<name>).
         #[arg(long)]
         dir: Option<PathBuf>,
+        /// Re-list opened folders every this many seconds (0: only on `refresh`).
+        #[arg(long, value_name = "SECS")]
+        refresh_every: Option<u64>,
     },
     /// Remove a mount and delete its local folder, including downloaded copies.
     Unmount { name: String },
-    /// Show registered mounts.
+    /// Show mounts and whether they are running.
     List,
+    /// Bring a running mount's opened folders up to date with the server.
+    Refresh { name: String },
     /// List a remote directory.
     Ls {
         /// [user@]host[:path]
@@ -121,11 +129,23 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         options: cli.ssh_options,
     };
     let remote = match &cli.command {
-        Command::Mount { remote, name, dir } => {
-            return mount(remote, name.as_deref(), dir.clone(), &opts);
+        Command::Mount {
+            target,
+            name,
+            dir,
+            refresh_every,
+        } => {
+            return mounts::mount(MountArgs {
+                target: target.clone(),
+                name: name.clone(),
+                dir: dir.clone(),
+                refresh_every: *refresh_every,
+                ssh: opts,
+            });
         }
-        Command::Unmount { name } => return unmount(name),
-        Command::List => return list(),
+        Command::Unmount { name } => return mounts::unmount(name),
+        Command::List => return mounts::list(),
+        Command::Refresh { name } => return mounts::refresh(name),
         Command::Ls { remote, .. } | Command::Stat { remote } | Command::Cat { remote, .. } => {
             remote
         }
@@ -158,133 +178,13 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             inflight,
             ..
         } => cat(sftp, &path, offset, len, discard, inflight),
-        Command::Mount { .. } | Command::Unmount { .. } | Command::List => unreachable!(),
-    }
-}
-
-fn mount(
-    spec: &str,
-    name: Option<&str>,
-    dir: Option<PathBuf>,
-    opts: &SshOptions,
-) -> anyhow::Result<()> {
-    let remote = Remote::parse(spec).map_err(anyhow::Error::msg)?;
-    let name = name.map_or_else(|| default_mount_name(&remote.destination), str::to_string);
-    let local = match dir {
-        Some(dir) => std::path::absolute(dir)?,
-        None => sync_root::default_path(&name)?,
-    };
-
-    let session = Session::connect(&remote.destination, opts)?;
-    let root = session
-        .sftp
-        .realpath(if remote.path.is_empty() {
-            b"."
-        } else {
-            remote.path.as_bytes()
-        })
-        .with_context(|| format!("resolving {:?}", remote.path))?;
-    let attrs = session
-        .sftp
-        .stat(&root)
-        .with_context(|| format!("stat {}", show(&root)))?;
-    if attrs.file_type() != FileType::Dir {
-        bail!("{} is not a directory", show(&root));
-    }
-
-    let source = MountSource {
-        destination: remote.destination.clone(),
-        remote_root: root.clone(),
-    };
-    sync_root::ensure_registered(&name, &local, &source)?;
-    // M0: without blocking implicit hydration, antivirus scanning our own handles re-downloads
-    // files we just freed up.
-    let link = Link::new(remote.destination.clone(), opts.clone(), session);
-    let connection = cloud_filter::root::Session::new()
-        .block_implicit_hydration()
-        .connect(&local, Provider::new(link, root))
-        .context("connecting to the sync root")?;
-    log!(
-        "mounted {} at {} (Ctrl+C to stop)",
-        sync_root::describe(&source),
-        local.display()
-    );
-
-    let (tx, rx) = mpsc::channel();
-    ctrlc::set_handler(move || _ = tx.send(()))?;
-    // While the connection is down, callbacks fail at once (files not downloaded show
-    // "network unavailable") and this loop reconnects, waiting longer after each failure.
-    let mut delay = RECONNECT_FIRST;
-    let mut next_attempt = Instant::now();
-    let mut down = false;
-    loop {
-        if rx.recv_timeout(Duration::from_secs(1)).is_ok() {
-            log!("stopping; downloaded files stay available offline");
-            return Ok(());
-        }
-        let link = connection.filter().link();
-        let Some(reason) = link.down() else {
-            continue;
-        };
-        if !down {
-            log!("lost the SSH connection ({reason}); reconnecting");
-            down = true;
-        }
-        if Instant::now() < next_attempt {
-            continue;
-        }
-        match link.reconnect() {
-            Ok(()) => {
-                log!("reconnected");
-                down = false;
-                delay = RECONNECT_FIRST;
-            }
-            Err(e) => {
-                log!("!! reconnecting failed: {e:#}; next try in {delay:?}");
-                next_attempt = Instant::now() + delay;
-                delay = (delay * 2).min(RECONNECT_MAX);
-            }
+        Command::Mount { .. }
+        | Command::Unmount { .. }
+        | Command::List
+        | Command::Refresh { .. } => {
+            unreachable!()
         }
     }
-}
-
-const RECONNECT_FIRST: Duration = Duration::from_secs(2);
-const RECONNECT_MAX: Duration = Duration::from_secs(60);
-
-fn unmount(name: &str) -> anyhow::Result<()> {
-    let path = sync_root::unregister(name)?;
-    println!("unmounted {name} and deleted {}", path.display());
-    Ok(())
-}
-
-fn list() -> anyhow::Result<()> {
-    let mounts = sync_root::mounts()?;
-    if mounts.is_empty() {
-        println!("no mounts");
-    }
-    for mount in mounts {
-        let source = mount
-            .source
-            .as_ref()
-            .map_or("?".into(), sync_root::describe);
-        println!("{:<20} {:<40} {}", mount.name, source, mount.path.display());
-    }
-    Ok(())
-}
-
-/// `me@build.example.com` → `build.example.com`, safe for a folder and a sync root id.
-fn default_mount_name(destination: &str) -> String {
-    let host = destination.rsplit('@').next().unwrap_or(destination);
-    host.chars()
-        .filter(|c| !matches!(c, '[' | ']'))
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect()
 }
 
 fn ls(sftp: &Sftp, dir: &[u8], long: bool) -> anyhow::Result<()> {
