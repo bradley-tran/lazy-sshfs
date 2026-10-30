@@ -1,0 +1,143 @@
+//! Runs the SFTP subsystem through the system `ssh.exe`, the way sshfs does on Linux, so
+//! `~/.ssh/config`, the agent, ProxyJump and known_hosts all behave exactly as for `ssh`.
+
+use std::{
+    io,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+};
+
+use crate::sftp::{self, Sftp};
+
+/// Windows' own OpenSSH client. Git for Windows puts its MSYS `ssh.exe` first on PATH, but that
+/// one uses MSYS paths and its own agent, so prefer this.
+const SYSTEM_SSH: &str = r"C:\Windows\System32\OpenSSH\ssh.exe";
+
+/// Where to connect: `[user@]host[:path]`, where host may be a `~/.ssh/config` alias.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remote {
+    pub destination: String,
+    /// Empty means the login directory.
+    pub path: String,
+}
+
+impl Remote {
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        // `[::1]:path` style IPv6 literals keep their colons.
+        let host_end = match spec.find('[') {
+            Some(open) => open + spec[open..].find(']').ok_or("missing ] in IPv6 address")?,
+            None => 0,
+        };
+        let split = spec[host_end..].find(':').map(|i| host_end + i);
+        let (destination, path) = match split {
+            Some(i) => (&spec[..i], &spec[i + 1..]),
+            None => (spec, ""),
+        };
+        if destination.is_empty() || destination.ends_with('@') {
+            return Err(format!("no host in {spec:?}"));
+        }
+        Ok(Remote { destination: destination.to_string(), path: path.to_string() })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SshOptions {
+    /// `ssh.exe` to run; defaults to Windows' OpenSSH, then whatever `ssh` is on PATH.
+    pub program: Option<PathBuf>,
+    pub port: Option<u16>,
+    /// Passes `-v` to ssh.
+    pub verbose: bool,
+    /// Extra `-o` options for ssh, e.g. `UserKnownHostsFile=...`.
+    pub options: Vec<String>,
+}
+
+/// An SFTP session over a running `ssh.exe`; dropping it ends the process.
+pub struct Session {
+    pub sftp: Sftp,
+    child: Child,
+}
+
+impl Session {
+    pub fn connect(destination: &str, opts: &SshOptions) -> anyhow::Result<Self> {
+        let program = opts.program.clone().unwrap_or_else(|| {
+            let system = PathBuf::from(SYSTEM_SSH);
+            if system.exists() { system } else { PathBuf::from("ssh") }
+        });
+        let mut cmd = Command::new(&program);
+        // As sshfs: no X11 or agent forwarding, no port forwards from config, no tty, and
+        // keepalives so a dead link is noticed instead of hanging.
+        cmd.args(["-x", "-a", "-T", "-oClearAllForwardings=yes"])
+            .args(["-oServerAliveInterval=15", "-oServerAliveCountMax=3"]);
+        if let Some(port) = opts.port {
+            cmd.arg("-p").arg(port.to_string());
+        }
+        if opts.verbose {
+            cmd.arg("-v");
+        }
+        for option in &opts.options {
+            cmd.arg(format!("-o{option}"));
+        }
+        // `--` so a destination starting with `-` can't be taken as an option.
+        cmd.args(["-s", "--", destination, "sftp"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            // ssh's prompts and errors go straight to the user's console.
+            .stderr(Stdio::inherit());
+
+        let mut child = cmd.spawn().map_err(|e| {
+            anyhow::anyhow!("starting {}: {e}", program.display())
+        })?;
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let stdin = child.stdin.take().expect("stdin is piped");
+        match Sftp::new(stdout, stdin) {
+            Ok(sftp) => Ok(Session { sftp, child }),
+            Err(e) => Err(handshake_error(&mut child, e)),
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        _ = self.child.kill();
+        _ = self.child.wait();
+    }
+}
+
+/// A failed handshake usually means ssh itself gave up (auth, host key, DNS); say so.
+fn handshake_error(child: &mut Child, e: sftp::Error) -> anyhow::Error {
+    let eof = matches!(&e, sftp::Error::Io(io) if io.kind() == io::ErrorKind::UnexpectedEof);
+    match child.wait() {
+        Ok(status) if eof => anyhow::anyhow!("ssh exited ({status}) before SFTP started"),
+        _ => {
+            _ = child.kill();
+            anyhow::anyhow!("SFTP handshake failed: {e}")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(spec: &str) -> (String, String) {
+        let r = Remote::parse(spec).unwrap();
+        (r.destination, r.path)
+    }
+
+    #[test]
+    fn parses_remote_specs() {
+        assert_eq!(parse("Dev"), ("Dev".into(), "".into()));
+        assert_eq!(parse("Dev:/etc"), ("Dev".into(), "/etc".into()));
+        assert_eq!(parse("me@host:rel/dir"), ("me@host".into(), "rel/dir".into()));
+        assert_eq!(parse("host:"), ("host".into(), "".into()));
+        assert_eq!(parse("[::1]:/tmp"), ("[::1]".into(), "/tmp".into()));
+        assert_eq!(parse("me@[fe80::1]"), ("me@[fe80::1]".into(), "".into()));
+    }
+
+    #[test]
+    fn rejects_missing_host() {
+        assert!(Remote::parse(":/etc").is_err());
+        assert!(Remote::parse("me@:/etc").is_err());
+        assert!(Remote::parse("[::1").is_err());
+    }
+}
