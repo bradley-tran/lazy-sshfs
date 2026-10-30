@@ -1,6 +1,6 @@
 # Lazy SSHFS
 
-Access files & directory on any ssh server directly in Windows Explorer using Windows Cloud Files API
+Access files & directories on any ssh server directly in Windows Explorer using Windows Cloud Files API.
 
 Windows 11 only. Mounts are read-only for now.
 
@@ -15,7 +15,8 @@ lazy-sshfs unmount myserver            # removes the mount and deletes its local
 ```
 
 `myserver` can be anything `ssh` accepts, including `~/.ssh/config` aliases and `user@host`.
-The mount goes to `%USERPROFILE%\LazySSHFS\<name>`; `--name` and `--dir` override that.
+The mount goes to `%USERPROFILE%\LazySSHFS\<name>`; `--name` and `--dir` override that. The
+folder can't be inside AppData (`%TEMP%` included): Windows hides sync roots there.
 `ls`, `stat` and `cat` work on a remote path directly, without mounting.
 
 A mount is saved with its options (`-p`, `-o`, `--ssh`, `--dir`, `--refresh-every`) in

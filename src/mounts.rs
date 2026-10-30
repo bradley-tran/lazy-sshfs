@@ -159,9 +159,7 @@ fn resolve(config: &Config, args: &MountArgs) -> anyhow::Result<(String, MountCo
             return Ok((args.target.clone(), saved.clone()));
         }
         // Registered before mounts were saved: adopt the registration.
-        if let Some(mount) = sync_root::mounts()?
-            .into_iter()
-            .find(|m| m.name == args.target)
+        if let Some(mount) = sync_root::mount(&args.target)?
             && let Some(source) = &mount.source
         {
             let saved = MountConfig {
@@ -257,26 +255,31 @@ pub fn unmount(name: &str) -> anyhow::Result<()> {
         bail!("mount {name:?} is still running; stop it (Ctrl+C) first");
     }
     let mut config = Config::load()?;
-    let registered = sync_root::mounts()?.iter().any(|m| m.name == name);
-    if !registered && !config.mounts.contains_key(name) {
+    let saved = config.mounts.get(name);
+    if saved.is_none() && sync_root::mount(name)?.is_none() {
         bail!("no mount named {name:?}");
     }
-    if registered {
-        let path = sync_root::unregister(name)?;
-        println!("unmounted {name} and deleted {}", path.display());
+    match sync_root::unregister(name, saved.map(|s| s.dir.as_path()))? {
+        Some(path) => println!("unmounted {name} and deleted {}", path.display()),
+        None => println!("unmounted {name}"),
     }
     if config.mounts.remove(name).is_some() {
         config.save()?;
-        if !registered {
-            println!("forgot {name}");
-        }
     }
     Ok(())
 }
 
 pub fn list() -> anyhow::Result<()> {
     let config = Config::load()?;
-    let registered = sync_root::mounts()?;
+    // The full list can miss roots (see sync_root::mount), so saved ones are looked up by id.
+    let mut registered = sync_root::mounts()?;
+    for name in config.mounts.keys() {
+        if !registered.iter().any(|m| &m.name == name)
+            && let Some(mount) = sync_root::mount(name)?
+        {
+            registered.push(mount);
+        }
+    }
     let names: BTreeSet<_> = config
         .mounts
         .keys()

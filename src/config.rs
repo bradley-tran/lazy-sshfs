@@ -1,4 +1,5 @@
-//! Saved mounts and per-mount runtime files, all under `%LOCALAPPDATA%\lazy-sshfs`:
+//! Saved mounts and per-mount runtime files, all under `%LOCALAPPDATA%\lazy-sshfs` (or
+//! `%LAZY_SSHFS_STATE_DIR%`, which the integration tests use to stay out of the real one):
 //!
 //! - `mounts.toml`: how to mount each saved mount again by name.
 //! - `logs\<name>.log`: what a mount did.
@@ -41,6 +42,9 @@ pub struct Config {
 }
 
 pub fn state_dir() -> anyhow::Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("LAZY_SSHFS_STATE_DIR") {
+        return Ok(dir.into());
+    }
     let local = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?;
     Ok(Path::new(&local).join("lazy-sshfs"))
 }

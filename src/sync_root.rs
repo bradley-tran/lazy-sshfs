@@ -83,6 +83,12 @@ pub fn ensure_registered(name: &str, path: &Path, source: &MountSource) -> anyho
         return Ok(());
     }
 
+    ensure!(
+        !in_app_data(path),
+        "{} is inside AppData, where Windows hides sync roots (they could not be unmounted \
+         cleanly); choose another --dir",
+        path.display()
+    );
     if path.exists() {
         let mut entries =
             fs::read_dir(path).with_context(|| format!("reading {}", path.display()))?;
@@ -108,22 +114,51 @@ pub fn ensure_registered(name: &str, path: &Path, source: &MountSource) -> anyho
             .with_path(path)?,
     )
     .context("registering the sync root")?;
+    // Windows silently hides roots in some places (AppData is one); such a root could never
+    // be looked up again, so don't keep it.
+    if !id.is_registered()? {
+        _ = id.unregister();
+        bail!(
+            "Windows registered {} but then would not list it; choose another --dir",
+            path.display()
+        );
+    }
     log!("registered {} for {}", path.display(), describe(source));
     Ok(())
 }
 
-/// Unregisters the mount and deletes its folder, returning the folder.
-pub fn unregister(name: &str) -> anyhow::Result<PathBuf> {
+fn in_app_data(path: &Path) -> bool {
+    let path = path.to_string_lossy().to_lowercase();
+    ["LOCALAPPDATA", "APPDATA"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .filter_map(|dir| {
+            Path::new(&dir)
+                .parent()
+                .map(|p| p.to_string_lossy().to_lowercase())
+        })
+        .any(|app_data| path.starts_with(&format!("{app_data}\\")))
+}
+
+/// Unregisters the mount and deletes its folder, returning the folder. `saved_dir` is where
+/// the saved mount says it lives, for when Windows can't report the root's path.
+pub fn unregister(name: &str, saved_dir: Option<&Path>) -> anyhow::Result<Option<PathBuf>> {
     let id = id(name)?;
-    ensure!(id.is_registered()?, "no mount named {name:?}");
-    let path = id.info()?.path();
+    let path = match mount(name)? {
+        Some(mount) => Some(mount.path),
+        None => saved_dir.map(Path::to_path_buf),
+    };
     // The folder is about to be deleted recursively; refuse anything that is not plainly a
-    // folder of its own.
-    ensure!(
-        path.components().count() >= 3 && path.is_dir(),
-        "refusing to wipe {} for mount {name:?}",
-        path.display()
-    );
+    // folder of its own. A folder already gone just leaves the registration to remove.
+    if let Some(path) = &path {
+        ensure!(
+            path.components().count() >= 3 && (path.is_dir() || !path.exists()),
+            "refusing to wipe {} for mount {name:?}",
+            path.display()
+        );
+    }
+    // By id even when lookups say there is no such root: they can miss registered roots
+    // (see [mount]), and unregistering an unknown id is harmless.
     id.unregister().map_err(|e| {
         // ERROR_CLOUD_FILE_INVALID_REQUEST: the root is still connected.
         if e.code().0 as u32 == 0x8007_017C {
@@ -132,10 +167,31 @@ pub fn unregister(name: &str) -> anyhow::Result<PathBuf> {
             anyhow::Error::new(e).context("unregistering the sync root")
         }
     })?;
-    fs::remove_dir_all(&path).with_context(|| format!("deleting {}", path.display()))?;
-    Ok(path)
+    match path {
+        Some(path) if path.exists() => {
+            fs::remove_dir_all(&path).with_context(|| format!("deleting {}", path.display()))?;
+            Ok(Some(path))
+        }
+        _ => Ok(None),
+    }
 }
 
+/// The mount registered under `name`, if any. Looked up by id: [mounts] can miss roots, as
+/// `GetCurrentSyncRoots` leaves some registered roots out.
+pub fn mount(name: &str) -> anyhow::Result<Option<Mount>> {
+    let id = id(name)?;
+    if !id.is_registered()? {
+        return Ok(None);
+    }
+    let info = id.info()?;
+    Ok(Some(Mount {
+        name: name.to_string(),
+        path: info.path(),
+        source: MountSource::decode(&info.blob()),
+    }))
+}
+
+/// Registered mounts, as far as `GetCurrentSyncRoots` reports them; see [mount].
 pub fn mounts() -> anyhow::Result<Vec<Mount>> {
     let mut mounts = Vec::new();
     for info in active_roots()? {
