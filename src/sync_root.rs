@@ -18,6 +18,21 @@ use cloud_filter::root::{
 const PROVIDER: &str = "LazySSHFS";
 const ICON: &str = r"%SystemRoot%\system32\imageres.dll,-1043";
 
+/// Windows can briefly return NO_MORE_ITEMS while another root is being registered or
+/// a crashed provider is being reattached. Retry read-only lookups, never registration.
+fn lookup<T>(mut read: impl FnMut() -> windows::core::Result<T>) -> anyhow::Result<T> {
+    for attempt in 0..5 {
+        match read() {
+            Ok(value) => return Ok(value),
+            Err(e) if e.code().0 as u32 == 0x8007_0103 && attempt < 4 => {
+                std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)))
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    unreachable!()
+}
+
 /// What a sync root is mounted from, kept in the registration so a remount can check it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountSource {
@@ -69,8 +84,8 @@ pub fn default_path(name: &str) -> anyhow::Result<PathBuf> {
 /// that crashed) matches.
 pub fn ensure_registered(name: &str, path: &Path, source: &MountSource) -> anyhow::Result<()> {
     let id = id(name)?;
-    if id.is_registered()? {
-        let info = id.info()?;
+    if lookup(|| id.is_registered()).context("looking up sync root registration")? {
+        let info = lookup(|| id.info()).context("reading sync root registration")?;
         let existing = MountSource::decode(&info.blob());
         if !same_path(&info.path(), path) || existing.as_ref() != Some(source) {
             bail!(
@@ -116,7 +131,7 @@ pub fn ensure_registered(name: &str, path: &Path, source: &MountSource) -> anyho
     .context("registering the sync root")?;
     // Windows silently hides roots in some places (AppData is one); such a root could never
     // be looked up again, so don't keep it.
-    if !id.is_registered()? {
+    if !lookup(|| id.is_registered())? {
         _ = id.unregister();
         bail!(
             "Windows registered {} but then would not list it; choose another --dir",
@@ -180,10 +195,10 @@ pub fn unregister(name: &str, saved_dir: Option<&Path>) -> anyhow::Result<Option
 /// `GetCurrentSyncRoots` leaves some registered roots out.
 pub fn mount(name: &str) -> anyhow::Result<Option<Mount>> {
     let id = id(name)?;
-    if !id.is_registered()? {
+    if !lookup(|| id.is_registered())? {
         return Ok(None);
     }
-    let info = id.info()?;
+    let info = lookup(|| id.info())?;
     Ok(Some(Mount {
         name: name.to_string(),
         path: info.path(),
@@ -194,7 +209,7 @@ pub fn mount(name: &str) -> anyhow::Result<Option<Mount>> {
 /// Registered mounts, as far as `GetCurrentSyncRoots` reports them; see [mount].
 pub fn mounts() -> anyhow::Result<Vec<Mount>> {
     let mut mounts = Vec::new();
-    for info in active_roots()? {
+    for info in lookup(active_roots)? {
         // Not `SyncRootId::to_components`: it panics on ids with more than three parts, and
         // other providers' account names may contain `!` (OneDrive's do).
         let id = info.id().to_os_string().to_string_lossy().into_owned();

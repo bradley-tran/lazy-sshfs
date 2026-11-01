@@ -91,7 +91,9 @@ fn downloads_large_files_intact() {
     assert_eq!(fs::metadata(&big).unwrap().len(), 5_000_003);
     assert!(!is_local(&big), "nothing downloaded before it is read");
     assert!(fs::read(&big).unwrap() == expected, "content differs");
-    assert!(is_local(&big));
+    wait_for("hydration attributes", Duration::from_secs(5), || {
+        is_local(&big)
+    });
 }
 
 #[test]
@@ -99,7 +101,7 @@ fn is_read_only() {
     let server = server_or_skip!();
     let remote = server.scratch();
     remote.run(FIXTURE);
-    let mount = Mount::start(&server, &remote, "readonly", &[]);
+    let mount = Mount::start(&server, &remote, "readonly", &["--read-only"]);
 
     assert!(fs::remove_file(mount.path("plain.txt")).is_err());
     assert!(fs::rename(mount.path("plain.txt"), mount.path("moved.txt")).is_err());
@@ -116,7 +118,9 @@ fn frees_up_space_and_keeps_folders_on_device() {
 
     let plain = mount.path("plain.txt");
     assert_eq!(read(&plain), "plain file\n");
-    assert!(is_local(&plain));
+    wait_for("hydration attributes", Duration::from_secs(5), || {
+        is_local(&plain)
+    });
     free_up(&plain);
     assert_eq!(read(&plain), "plain file\n", "downloads again when read");
 
@@ -175,7 +179,7 @@ fn refresh_applies_server_changes_and_keeps_local_edits() {
     let server = server_or_skip!();
     let remote = server.scratch();
     remote.run(FIXTURE);
-    let mount = Mount::start(&server, &remote, "refresh", &[]);
+    let mount = Mount::start(&server, &remote, "refresh", &["--read-only"]);
 
     // Open what refresh should revisit, and edit one file locally.
     assert!(mount.path("sub/deeper/leaf.txt").exists());

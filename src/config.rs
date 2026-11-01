@@ -33,6 +33,9 @@ pub struct MountConfig {
     /// Re-list opened folders this often, in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_every: Option<u64>,
+    /// Absent on old mounts: never upload pre-existing local edits on upgrade.
+    #[serde(default)]
+    pub writable: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -75,7 +78,8 @@ impl Config {
     }
 }
 
-fn run_file(name: &str, extension: &str) -> anyhow::Result<PathBuf> {
+pub fn run_file(name: &str, extension: &str) -> anyhow::Result<PathBuf> {
+    crate::writeback::directory(name)?;
     Ok(state_dir()?.join("run").join(format!("{name}.{extension}")))
 }
 
@@ -149,6 +153,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_mounts_remain_readonly_and_write_mode_roundtrips() {
+        let mut mount: MountConfig = toml::from_str("remote='host:/srv'\ndir='C:\\mount'").unwrap();
+        assert!(!mount.writable);
+        mount.writable = true;
+        let back: MountConfig = toml::from_str(&toml::to_string(&mount).unwrap()).unwrap();
+        assert!(back.writable);
+    }
+
+    #[test]
     fn config_round_trips_and_omits_defaults() {
         let mut config = Config::default();
         config.mounts.insert(
@@ -160,6 +173,7 @@ mod tests {
                 ssh: None,
                 options: vec!["ConnectTimeout=5".into()],
                 refresh_every: None,
+                writable: false,
             },
         );
         let text = toml::to_string_pretty(&config).unwrap();

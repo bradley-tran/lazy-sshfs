@@ -1,6 +1,6 @@
 //! The Cloud Files callbacks, answered from the SFTP session.
 //!
-//! Read-only: listing and hydration come from the server; deletes and renames are refused.
+//! Listing and hydration come from the server; writable mounts journal local mutations.
 
 mod refresh;
 
@@ -28,6 +28,7 @@ use crate::{
     names,
     sftp::{self, Attrs, FileType, Sftp},
     transport::{Link, Session},
+    writeback::{Writeback, local},
 };
 
 /// Transfers must be 4 KiB multiples unless they end at end of file.
@@ -43,18 +44,28 @@ const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 
 pub struct Provider {
     link: Link,
-    remote_root: Vec<u8>,
+    pub(crate) remote_root: Vec<u8>,
     local_root: PathBuf,
     worker: Worker,
+    pub(crate) writeback: Option<Arc<Writeback>>,
 }
 
 impl Provider {
-    pub fn new(link: Link, remote_root: Vec<u8>, local_root: PathBuf) -> Self {
+    pub(crate) fn follow_pin(&self, path: &Path) {
+        self.worker.push(Task::Pin(path.to_path_buf()));
+    }
+    pub fn new(
+        link: Link,
+        remote_root: Vec<u8>,
+        local_root: PathBuf,
+        writeback: Option<Arc<Writeback>>,
+    ) -> Self {
         Provider {
             link,
             remote_root,
             local_root,
-            worker: Worker::start(),
+            worker: Worker::start(writeback.clone()),
+            writeback,
         }
     }
 
@@ -74,17 +85,21 @@ impl Provider {
     }
 
     /// The placeholder's identity; the mount root itself has none.
-    fn identity(request: &Request) -> CResult<Identity> {
+    fn identity(&self, request: &Request) -> CResult<Identity> {
         if request.file_blob().is_empty() {
             return Ok(Identity::root());
         }
-        Identity::decode(request.file_blob()).ok_or_else(|| {
+        let identity = Identity::decode(request.file_blob()).ok_or_else(|| {
             log!(
                 "!! {} has an identity this version does not understand",
                 request.path().display()
             );
             CloudErrorKind::InvalidRequest
-        })
+        })?;
+        Ok(self
+            .writeback
+            .as_ref()
+            .map_or(identity.clone(), |w| w.resolve(request.file_id(), identity)))
     }
 
     /// What the remote folder holds, as Explorer will show it: symlinks resolved, special files
@@ -148,7 +163,7 @@ impl Provider {
                 skip(&"path too long to store");
                 continue;
             }
-            shown.push((&entry.name, attrs, identity));
+            shown.push((&entry.name, attrs, identity, via_link || dir.links > 0));
         }
 
         let names = names::unique(
@@ -160,7 +175,7 @@ impl Provider {
         let children = shown
             .into_iter()
             .zip(names)
-            .map(|((remote_name, attrs, identity), name)| {
+            .map(|((remote_name, attrs, identity, linked), name)| {
                 if log_names && *String::from_utf8_lossy(remote_name) != *name {
                     log!("   showing {} as {name}", show(&join(&remote, remote_name)));
                 }
@@ -168,6 +183,7 @@ impl Provider {
                     name,
                     attrs,
                     identity,
+                    linked,
                 }
             })
             .collect();
@@ -176,16 +192,17 @@ impl Provider {
 }
 
 /// One entry of a remote folder, as shown locally.
-struct Child {
+pub(crate) struct Child {
     /// The name in Explorer.
-    name: String,
+    pub(crate) name: String,
     /// The entry's attributes, or its target's for a symlink.
-    attrs: Attrs,
-    identity: Identity,
+    pub(crate) attrs: Attrs,
+    pub(crate) identity: Identity,
+    pub(crate) linked: bool,
 }
 
 impl Child {
-    fn is_dir(&self) -> bool {
+    pub(crate) fn is_dir(&self) -> bool {
         self.attrs.file_type() == FileType::Dir
     }
 
@@ -203,7 +220,7 @@ impl SyncFilter for Provider {
     ) -> CResult<()> {
         let started = Instant::now();
         let session = self.session()?;
-        let dir = Self::identity(&request)?;
+        let dir = self.identity(&request)?;
         let remote = self.remote_path(&dir);
         let (children, skipped) = self
             .remote_children(&session.sftp, &dir, true)
@@ -239,6 +256,12 @@ impl SyncFilter for Provider {
         for e in failed.iter().take(3) {
             log!("!! placeholder failed: {e}");
         }
+        if let Some(w) = &self.writeback
+            && let Err(e) = w.listed(&local_dir, &children)
+        {
+            log!("!! cataloguing placeholders: {e:#}");
+            w.error(&format!("cataloguing placeholders: {e:#}"));
+        }
         Ok(())
     }
 
@@ -251,7 +274,7 @@ impl SyncFilter for Provider {
         let started = Instant::now();
         let session = self.session()?;
         let sftp = &session.sftp;
-        let identity = Self::identity(&request)?;
+        let identity = self.identity(&request)?;
         let remote = self.remote_path(&identity);
 
         // Serving a file that changed since its placeholder was made would mix old and new
@@ -260,7 +283,9 @@ impl SyncFilter for Provider {
         let attrs = sftp.stat(&remote).map_err(|e| {
             if e.is_not_found() {
                 log!("{} is gone from the server; removing it", show(&remote));
-                self.worker.push(Task::Remove(request.path()));
+                if !self.is_dirty(&request.path()) {
+                    self.worker.push(Task::Remove(request.path()));
+                }
             } else {
                 log!("!! stat {}: {e}", show(&remote));
             }
@@ -268,6 +293,9 @@ impl SyncFilter for Provider {
         })?;
         let now = (attrs.size.unwrap_or(0), mtime(&attrs));
         if now != (identity.size, identity.mtime) {
+            if self.is_dirty(&request.path()) {
+                return Err(CloudErrorKind::Unsuccessful);
+            }
             log!(
                 "{} changed on the server ({} -> {} bytes); refreshing it, open it again",
                 show(&remote),
@@ -296,6 +324,7 @@ impl SyncFilter for Provider {
         })?;
         let mut buf = Vec::with_capacity(TRANSFER + sftp.read_len() as usize);
         let mut position = start;
+        let mut hash = blake3::Hasher::new();
         let transfer = |data: &[u8], position: u64| -> sftp::Result<()> {
             ticket.write_at(data, position).map_err(|e| {
                 // Cancelled or timed out: stop reading.
@@ -308,6 +337,7 @@ impl SyncFilter for Provider {
         };
         let read = sftp
             .read_range(&handle, start..end, INFLIGHT, |_, data| {
+                hash.update(data);
                 buf.extend_from_slice(data);
                 if buf.len() >= TRANSFER {
                     let n = buf.len() / PAGE as usize * PAGE as usize;
@@ -330,6 +360,17 @@ impl SyncFilter for Provider {
             log!("!! reading {} {start}..{end}: {e}", show(&remote));
             return Err(cloud_error(&e));
         }
+        if start == 0 && end == size && self.writeback.is_some() {
+            // TRANSFER_DATA can release the application before this callback returns.
+            // Keep durable bookkeeping off the completion path and let Windows finish
+            // updating the placeholder's hydration attributes promptly.
+            self.worker.push(Task::Hydrated {
+                path: request.path(),
+                fid: request.file_id(),
+                identity: identity.clone(),
+                digest: hash.finalize().to_hex().to_string(),
+            });
+        }
         let secs = started.elapsed().as_secs_f64();
         log!(
             "fetched {} {start}..{end} ({:.1} MiB/s, for {})",
@@ -351,10 +392,13 @@ impl SyncFilter for Provider {
 
     fn dehydrate(
         &self,
-        _request: Request,
+        request: Request,
         ticket: ticket::Dehydrate,
         _info: info::Dehydrate,
     ) -> CResult<()> {
+        if self.is_dirty(&request.path()) {
+            return Err(CloudErrorKind::AccessDenied);
+        }
         ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
     }
 
@@ -364,6 +408,18 @@ impl SyncFilter for Provider {
         if info.is_undelete() || ours {
             return ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful);
         }
+        if let Some(w) = &self.writeback {
+            let id = w
+                .prepare(self, &request.path(), None, info.is_directory())
+                .map_err(|e| {
+                    log!("!! delete: {e:#}");
+                    CloudErrorKind::AccessDenied
+                })?;
+            return ticket.pass().map_err(|_| {
+                w.cancel_intent(id);
+                CloudErrorKind::Unsuccessful
+            });
+        }
         log!(
             "refused delete of {} (read-only mount)",
             request.path().display()
@@ -371,12 +427,30 @@ impl SyncFilter for Provider {
         Err(CloudErrorKind::AccessDenied)
     }
 
-    fn rename(
-        &self,
-        request: Request,
-        _ticket: ticket::Rename,
-        _info: info::Rename,
-    ) -> CResult<()> {
+    fn rename(&self, request: Request, ticket: ticket::Rename, info: info::Rename) -> CResult<()> {
+        if request.try_process().map(|p| p.id()) == Some(std::process::id()) {
+            return ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful);
+        }
+        if let Some(w) = &self.writeback {
+            if !info.source_in_scope() || !info.target_in_scope() {
+                return Err(CloudErrorKind::AccessDenied);
+            }
+            let id = w
+                .prepare(
+                    self,
+                    &request.path(),
+                    Some(&info.target_path()),
+                    info.is_directory(),
+                )
+                .map_err(|e| {
+                    log!("!! rename: {e:#}");
+                    CloudErrorKind::AccessDenied
+                })?;
+            return ticket.pass().map_err(|_| {
+                w.cancel_intent(id);
+                CloudErrorKind::Unsuccessful
+            });
+        }
         log!(
             "refused rename of {} (read-only mount)",
             request.path().display()
@@ -394,9 +468,39 @@ impl SyncFilter for Provider {
             }
         }
     }
+
+    fn closed(&self, _request: Request, _info: info::Closed) {
+        if let Some(w) = &self.writeback {
+            w.wake();
+        }
+    }
+    fn deleted(&self, request: Request, _info: info::Deleted) {
+        if let Some(w) = &self.writeback {
+            w.completed(&request.path(), None, true);
+        }
+    }
+    fn renamed(&self, request: Request, info: info::Renamed) {
+        if let Some(w) = &self.writeback {
+            w.completed(&request.path(), Some(&info.source_path()), false);
+        }
+    }
 }
 
-fn placeholder(name: &str, attrs: &Attrs, identity: &Identity) -> Option<PlaceholderCreateInfo> {
+impl Provider {
+    fn is_dirty(&self, path: &Path) -> bool {
+        // CfOpenFileWithOplock on the file currently awaiting FETCH_DATA can deadlock
+        // its hydration. Callback checks use the catalog; workers recheck the disk.
+        self.writeback
+            .as_ref()
+            .is_some_and(|w| w.pending_path(path))
+    }
+}
+
+pub(crate) fn placeholder(
+    name: &str,
+    attrs: &Attrs,
+    identity: &Identity,
+) -> Option<PlaceholderCreateInfo> {
     let info = PlaceholderCreateInfo::new(name)
         .metadata(metadata(attrs, name.starts_with('.')))
         .mark_in_sync();
@@ -427,6 +531,12 @@ fn mtime(attrs: &Attrs) -> u64 {
 
 /// Work that must not run on a callback thread, done one task at a time.
 enum Task {
+    Hydrated {
+        path: PathBuf,
+        fid: i64,
+        identity: Identity,
+        digest: String,
+    },
     /// A placeholder's attributes changed; act on its pin state.
     Pin(PathBuf),
     /// The file changed on the server: give the placeholder the new size and identity, and
@@ -444,6 +554,7 @@ impl Task {
     /// Tasks with the same key do the same work.
     fn key(&self) -> (u8, PathBuf) {
         match self {
+            Task::Hydrated { path, .. } => (3, path.clone()),
             Task::Pin(path) => (0, path.clone()),
             Task::Refresh { path, .. } => (1, path.clone()),
             Task::Remove(path) => (2, path.clone()),
@@ -460,7 +571,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn start() -> Self {
+    fn start(writeback: Option<Arc<Writeback>>) -> Self {
         let (tx, rx) = mpsc::channel::<Task>();
         let queued = Arc::new(Mutex::new(HashSet::new()));
         let worker_queued = queued.clone();
@@ -469,7 +580,45 @@ impl Worker {
             .spawn(move || {
                 for task in rx {
                     let key = task.key();
+                    if let Task::Hydrated {
+                        fid,
+                        identity,
+                        digest,
+                        ..
+                    } = &task
+                    {
+                        if let Some(w) = &writeback {
+                            w.hydrated(*fid, identity, digest.clone());
+                        }
+                        worker_queued.lock().unwrap().remove(&key);
+                        continue;
+                    }
+                    let path = match &task {
+                        Task::Hydrated { path, .. } => path,
+                        Task::Pin(p) | Task::Remove(p) | Task::Refresh { path: p, .. } => p,
+                    };
+                    let _gate = if matches!(&task, Task::Pin(_)) {
+                        None
+                    } else {
+                        writeback.as_ref().map(|w| w.gate.lock().unwrap())
+                    };
+                    if !matches!(&task, Task::Pin(_))
+                        && (local::dirty(path)
+                            || writeback.as_ref().is_some_and(|w| w.pending_path(path)))
+                    {
+                        worker_queued.lock().unwrap().remove(&key);
+                        continue;
+                    }
+                    if matches!(&task, Task::Pin(_))
+                        && writeback.as_ref().is_some_and(|w| w.pending_path(path))
+                    {
+                        worker_queued.lock().unwrap().remove(&key);
+                        continue;
+                    }
                     match task {
+                        Task::Hydrated { .. } => {
+                            unreachable!("hash records are handled before filesystem tasks")
+                        }
                         // Forget pins before acting: a change made meanwhile must be seen.
                         Task::Pin(path) => {
                             worker_queued.lock().unwrap().remove(&key);
@@ -480,8 +629,25 @@ impl Worker {
                             path,
                             identity,
                             attrs,
-                        } => refresh(&path, &identity, &attrs),
-                        Task::Remove(path) => remove(&path),
+                        } => {
+                            if refresh(&path, &identity, &attrs) {
+                                if let Some(w) = &writeback
+                                    && let Err(e) = w.refreshed(&path, &identity, &attrs)
+                                {
+                                    log!("!! recording refreshed placeholder: {e:#}");
+                                }
+                                apply_pin_state(&path);
+                            }
+                        }
+                        Task::Remove(path) => {
+                            remove(&path);
+                            if !path.exists()
+                                && let Some(w) = &writeback
+                                && let Err(e) = w.forget(&path)
+                            {
+                                log!("!! forgetting removed placeholder: {e:#}");
+                            }
+                        }
                     }
                     worker_queued.lock().unwrap().remove(&key);
                 }
@@ -500,6 +666,9 @@ impl Worker {
 /// "Always keep on this device" sets Pinned and "Free up space" sets Unpinned; acting on
 /// them is the provider's job.
 fn apply_pin_state(path: &Path) {
+    if local::dirty(path) {
+        return;
+    }
     let Some(pin) = Placeholder::open(path)
         .ok()
         .and_then(|p| p.info().ok().flatten())
@@ -521,8 +690,21 @@ fn apply_pin_state(path: &Path) {
                 .exclusive()
                 .open(path)
                 .and_then(|mut p| {
-                    p.update(UpdateOptions::default().dehydrate().mark_in_sync(), None)
-                        .map(|_| ())
+                    if p.info()?
+                        .is_some_and(|i| !i.is_in_sync() || i.modified_data_size() > 0)
+                    {
+                        return Err(windows::core::Error::from_hresult(
+                            windows::Win32::Foundation::ERROR_CLOUD_FILE_NOT_IN_SYNC.to_hresult(),
+                        ));
+                    }
+                    p.update(
+                        UpdateOptions::default()
+                            .update_if_in_sync()
+                            .dehydrate()
+                            .mark_in_sync(),
+                        None,
+                    )
+                    .map(|_| ())
                 });
             match result {
                 Ok(()) => log!("freed up {}", path.display()),
@@ -550,12 +732,10 @@ fn hydrate_tree(dir: &Path) {
     }
 }
 
-fn refresh(path: &Path, identity: &Identity, attrs: &Attrs) {
-    if retry("refreshing", path, || {
+fn refresh(path: &Path, identity: &Identity, attrs: &Attrs) -> bool {
+    retry("refreshing", path, || {
         update_placeholder(path, identity, attrs)
-    }) {
-        apply_pin_state(path); // a pinned file must be downloaded again
-    }
+    })
 }
 
 /// Gives a file placeholder new metadata and identity and drops its data, so the next read
@@ -567,23 +747,27 @@ fn update_placeholder(path: &Path, identity: &Identity, attrs: &Attrs) -> anyhow
         .is_some_and(|n| n.to_string_lossy().starts_with('.'));
     // Like freeing up space, this needs an exclusive handle; with a shared one the update
     // fails with "the handle is invalid".
-    OpenOptions::new()
-        .write_access()
-        .exclusive()
-        .open(path)?
-        .update(
-            UpdateOptions::default()
-                .metadata(metadata(attrs, hidden))
-                .blob(&blob)
-                .dehydrate()
-                .mark_in_sync(),
-            None,
-        )?;
+    let mut opened = OpenOptions::new().write_access().exclusive().open(path)?;
+    anyhow::ensure!(
+        opened
+            .info()?
+            .is_some_and(|i| i.is_in_sync() && i.modified_data_size() == 0),
+        "local changes appeared before refresh; preserved"
+    );
+    opened.update(
+        UpdateOptions::default()
+            .update_if_in_sync()
+            .metadata(metadata(attrs, hidden))
+            .blob(&blob)
+            .dehydrate()
+            .mark_in_sync(),
+        None,
+    )?;
     Ok(())
 }
 
 fn remove(path: &Path) {
-    retry("removing", path, || Ok(fs::remove_file(path)?));
+    retry("removing", path, || local::remove_clean(path));
 }
 
 /// Placeholder changes fail while an app still has the file open; try for a few seconds.
@@ -622,10 +806,10 @@ fn process(request: &Request) -> String {
 }
 
 /// `dir/name`, or `dir` when `name` is empty.
-fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
+pub(crate) fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
     let mut path = dir.to_vec();
     if !name.is_empty() {
-        if !path.ends_with(b"/") {
+        if !path.is_empty() && !path.ends_with(b"/") {
             path.push(b'/');
         }
         path.extend_from_slice(name);

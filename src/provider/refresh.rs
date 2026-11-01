@@ -56,6 +56,7 @@ impl Provider {
     /// Re-lists every folder already listed, adding, updating and removing placeholders to
     /// match the server. Stops early once `cancel` is set.
     pub fn refresh(&self, cancel: &AtomicBool) -> anyhow::Result<RefreshStats> {
+        let _gate = self.writeback.as_ref().map(|w| w.gate.lock().unwrap());
         let session = self.link.session().context("not connected")?;
         let mut stats = RefreshStats::default();
         self.refresh_dir(
@@ -103,6 +104,15 @@ impl Provider {
 
         let mut new = Vec::new();
         for child in &children {
+            if self
+                .writeback
+                .as_ref()
+                .is_some_and(|w| w.pending_path(&local.join(&child.name)))
+            {
+                stats.kept += 1;
+                locals.remove(&child.name.to_uppercase());
+                continue;
+            }
             let Some(local) = locals.remove(&child.name.to_uppercase()) else {
                 new.push(child);
                 continue;
@@ -133,6 +143,9 @@ impl Provider {
                 }
                 match update_placeholder(&local.path, &child.identity, &child.attrs) {
                     Ok(()) => {
+                        if let Some(w) = &self.writeback {
+                            w.refreshed(&local.path, &child.identity, &child.attrs)?;
+                        }
                         log!("updated {}", local.path.display());
                         stats.updated += 1;
                         // A pinned file must be downloaded again.
@@ -168,18 +181,31 @@ impl Provider {
                 }
             }
         }
+        if let Some(w) = &self.writeback {
+            w.listed(local, &children)?;
+        }
         Ok(())
     }
 
     /// Removes a placeholder whose remote entry is gone; true if it is gone locally too.
     fn remove_local(&self, local: &LocalEntry, stats: &mut RefreshStats) -> bool {
-        if !local.is_dir && local.changed_locally {
+        if self
+            .writeback
+            .as_ref()
+            .is_some_and(|w| w.pending_path(&local.path))
+            || (!local.is_dir && local.changed_locally)
+        {
             log!("kept {}: changed locally", local.path.display());
             stats.kept += 1;
             return false;
         }
         match remove_tree(&local.path) {
             Ok(()) => {
+                if let Some(w) = &self.writeback
+                    && let Err(e) = w.forget(&local.path)
+                {
+                    log!("!! forgetting removed placeholder: {e:#}");
+                }
                 log!("removed {} (gone from the server)", local.path.display());
                 stats.removed += 1;
                 true
@@ -197,7 +223,7 @@ impl Provider {
 /// keeping files changed locally (the folder then stays too).
 fn remove_tree(path: &Path) -> io::Result<()> {
     if !path.is_dir() {
-        return fs::remove_file(path);
+        return local::remove_clean(path).map_err(io::Error::other);
     }
     if is_populated(path) {
         for entry in fs::read_dir(path)? {
@@ -212,7 +238,7 @@ fn remove_tree(path: &Path) -> io::Result<()> {
             }
         }
     }
-    fs::remove_dir(path)
+    local::remove_clean(path).map_err(io::Error::other)
 }
 
 /// Whether Windows has listed this placeholder folder (an unlisted one is "partial").

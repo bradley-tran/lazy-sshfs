@@ -4,6 +4,7 @@ use std::{
     collections::BTreeSet,
     path::PathBuf,
     sync::{
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -20,6 +21,7 @@ use crate::{
     sftp::FileType,
     sync_root::{self, MountSource},
     transport::{Link, Remote, Session, SshOptions},
+    writeback::{self, Writeback},
 };
 
 const RECONNECT_FIRST: Duration = Duration::from_secs(2);
@@ -34,11 +36,15 @@ pub struct MountArgs {
     pub dir: Option<PathBuf>,
     pub refresh_every: Option<u64>,
     pub ssh: SshOptions,
+    pub writable: Option<bool>,
 }
 
 pub fn mount(args: MountArgs) -> anyhow::Result<()> {
     let mut config = Config::load()?;
     let (name, mut saved) = resolve(&config, &args)?;
+    if let Some(writable) = args.writable {
+        saved.writable = writable;
+    }
     // Options given now replace the saved ones and are saved with the mount.
     if args.ssh.port.is_some() {
         saved.port = args.ssh.port;
@@ -69,6 +75,9 @@ pub fn mount(args: MountArgs) -> anyhow::Result<()> {
         options: saved.options.clone(),
     };
     let session = Session::connect(&remote.destination, &opts)?;
+    if saved.writable {
+        writeback::require_atomic(&session.sftp)?;
+    }
     let root = session
         .sftp
         .realpath(if remote.path.is_empty() {
@@ -96,9 +105,17 @@ pub fn mount(args: MountArgs) -> anyhow::Result<()> {
     // M0: without blocking implicit hydration, antivirus scanning our own handles re-downloads
     // files we just freed up.
     let link = Link::new(remote.destination.clone(), opts, session);
+    let writeback = if saved.writable {
+        Some(Arc::new(Writeback::new(&name, &saved.dir)?))
+    } else {
+        None
+    };
     let connection = cloud_filter::root::Session::new()
         .block_implicit_hydration()
-        .connect(&saved.dir, Provider::new(link, root, saved.dir.clone()))
+        .connect(
+            &saved.dir,
+            Provider::new(link, root, saved.dir.clone(), writeback),
+        )
         .context("connecting to the sync root")?;
     log!(
         "mounted {} at {} (Ctrl+C to stop)",
@@ -111,6 +128,7 @@ pub fn mount(args: MountArgs) -> anyhow::Result<()> {
     let provider = connection.filter();
     let cancel = AtomicBool::new(false);
     let refreshing = AtomicBool::new(false);
+    let syncing = AtomicBool::new(false);
     let every = saved.refresh_every.map(Duration::from_secs);
     thread::scope(|scope| {
         let mut reconnect = Reconnect::new();
@@ -119,9 +137,92 @@ pub fn mount(args: MountArgs) -> anyhow::Result<()> {
             if rx.recv_timeout(Duration::from_secs(1)).is_ok() {
                 cancel.store(true, Ordering::Relaxed);
                 log!("stopping; downloaded files stay available offline");
+                if let Some(w) = &provider.writeback {
+                    w.connected(false);
+                }
+                let _ = std::fs::write(config::run_file(&name, "connection")?, "stopped");
                 return Ok(());
             }
             reconnect.tick(provider.link());
+            let connected = provider.link().session().is_some();
+            if let Some(w) = &provider.writeback {
+                w.connected(connected);
+            }
+            let state = if connected {
+                "connected"
+            } else {
+                "disconnected"
+            };
+            let path = config::run_file(&name, "connection")?;
+            if std::fs::read_to_string(&path).ok().as_deref() != Some(state) {
+                std::fs::write(path, state)?;
+            }
+            if !syncing.load(Ordering::Relaxed) {
+                let request = config::run_file(&name, "sync")?;
+                let token = std::fs::read_to_string(&request).ok();
+                if token.as_ref().is_some_and(|t| {
+                    t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+                }) {
+                    std::fs::remove_file(&request)?;
+                    log!("!! discarded invalid sync request");
+                    continue;
+                }
+                let due = provider.writeback.as_ref().is_some_and(|w| w.due());
+                if token.is_some() || due {
+                    if token.is_some() {
+                        std::fs::remove_file(&request)?;
+                    }
+                    syncing.store(true, Ordering::Relaxed);
+                    let (syncing, cancel, name) = (&syncing, &cancel, &name);
+                    scope.spawn(move || {
+                        let result = (|| -> anyhow::Result<()> {
+                            let w = provider
+                                .writeback
+                                .as_ref()
+                                .context("mount is read-only; remount with --write")?;
+                            w.active.store(true, Ordering::Relaxed);
+                            let deadline = Instant::now() + REFRESH_WAIT;
+                            loop {
+                                if cancel.load(Ordering::Relaxed) {
+                                    bail!("mount is stopping; changes remain queued");
+                                }
+                                w.cycle(provider)?;
+                                let status = writeback::status(name)?;
+                                if token.is_none() || status.pending == 0 {
+                                    break;
+                                }
+                                if !status.errors.is_empty() && !status.retryable {
+                                    bail!("{}", status.errors.join("\n"));
+                                }
+                                if Instant::now() >= deadline {
+                                    bail!("sync timed out; changes remain queued");
+                                }
+                                thread::sleep(Duration::from_millis(100));
+                            }
+                            Ok(())
+                        })();
+                        if let Some(w) = &provider.writeback {
+                            if let Err(e) = &result {
+                                w.error(&format!("{e:#}"));
+                            }
+                            w.active.store(false, Ordering::Relaxed);
+                        }
+                        if let Some(token) = token {
+                            let outcome = match result {
+                                Ok(()) => "ok: synchronized".into(),
+                                Err(e) => format!("error: {e:#}"),
+                            };
+                            if let Ok(path) = config::run_file(name, &format!("synced-{token}")) {
+                                let tmp = path.with_extension("tmp");
+                                if std::fs::write(&tmp, outcome).is_ok() {
+                                    let _ = std::fs::rename(tmp, path);
+                                }
+                            }
+                        }
+                        syncing.store(false, Ordering::Relaxed);
+                    });
+                }
+            }
 
             // A request arriving mid-refresh waits in its file for the next round.
             if refreshing.load(Ordering::Relaxed) {
@@ -169,6 +270,7 @@ fn resolve(config: &Config, args: &MountArgs) -> anyhow::Result<(String, MountCo
                 ssh: None,
                 options: Vec::new(),
                 refresh_every: None,
+                writable: false,
             };
             return Ok((mount.name, saved));
         }
@@ -201,6 +303,7 @@ fn resolve(config: &Config, args: &MountArgs) -> anyhow::Result<(String, MountCo
             ssh: None,
             options: Vec::new(),
             refresh_every: None,
+            writable: true,
         },
     ))
 }
@@ -250,7 +353,7 @@ impl Reconnect {
     }
 }
 
-pub fn unmount(name: &str) -> anyhow::Result<()> {
+pub fn unmount(name: &str, discard_local: bool) -> anyhow::Result<()> {
     if MountLock::is_held(name) {
         bail!("mount {name:?} is still running; stop it (Ctrl+C) first");
     }
@@ -259,12 +362,30 @@ pub fn unmount(name: &str) -> anyhow::Result<()> {
     if saved.is_none() && sync_root::mount(name)?.is_none() {
         bail!("no mount named {name:?}");
     }
+    if !discard_local {
+        let state = writeback::status(name)?;
+        let registered = sync_root::mount(name)?;
+        let dir = saved
+            .map(|s| s.dir.as_path())
+            .or_else(|| registered.as_ref().map(|m| m.path.as_path()));
+        if state.pending > 0
+            || dir.is_some_and(|p| writeback::local::has_unsynced(p).unwrap_or(true))
+        {
+            bail!(
+                "mount {name:?} has unsynchronized local data or operations; mount and sync it first, or use --discard-local to delete them"
+            );
+        }
+    }
     match sync_root::unregister(name, saved.map(|s| s.dir.as_path()))? {
         Some(path) => println!("unmounted {name} and deleted {}", path.display()),
         None => println!("unmounted {name}"),
     }
     if config.mounts.remove(name).is_some() {
         config.save()?;
+    }
+    let state = writeback::directory(name)?;
+    if state.exists() {
+        std::fs::remove_dir_all(&state)?;
     }
     Ok(())
 }
@@ -290,7 +411,10 @@ pub fn list() -> anyhow::Result<()> {
         println!("no mounts");
         return Ok(());
     }
-    println!("{:<20} {:<12} {:<40} FOLDER", "NAME", "STATE", "REMOTE");
+    println!(
+        "{:<20} {:<12} {:<10} {:<8} {:<7} {:<40} FOLDER",
+        "NAME", "STATE", "MODE", "PENDING", "ERRORS", "REMOTE"
+    );
     for name in names {
         let saved = config.mounts.get(&name);
         let mount = registered.iter().find(|m| m.name == name);
@@ -307,13 +431,97 @@ pub fn list() -> anyhow::Result<()> {
         let dir = saved
             .map(|s| s.dir.clone())
             .or_else(|| mount.map(|m| m.path.clone()));
+        let writable = saved.is_some_and(|s| s.writable);
+        let status = writeback::status(&name)?;
         println!(
-            "{name:<20} {state:<12} {:<40} {}",
+            "{name:<20} {state:<12} {:<10} {:<8} {:<7} {:<40} {}",
+            if writable { "write" } else { "read-only" },
+            status.pending,
+            status.errors.len(),
             remote.as_deref().unwrap_or("?"),
             dir.map_or("?".into(), |d| d.display().to_string())
         );
     }
     Ok(())
+}
+
+pub fn status(name: &str) -> anyhow::Result<()> {
+    let config = Config::load()?;
+    let saved = config.mounts.get(name).context("unknown saved mount")?;
+    let state = writeback::status(name)?;
+    let connection = if MountLock::is_held(name) {
+        std::fs::read_to_string(config::run_file(name, "connection")?).unwrap_or_else(|_| {
+            if state.connected {
+                "connected".into()
+            } else {
+                "starting".into()
+            }
+        })
+    } else {
+        "stopped".into()
+    };
+    println!(
+        "{name}: {}, {connection}, {} pending, {} errors",
+        if saved.writable { "write" } else { "read-only" },
+        state.pending,
+        state.errors.len()
+    );
+    for error in state.errors {
+        println!("  {error}");
+    }
+    Ok(())
+}
+
+pub fn sync(name: &str) -> anyhow::Result<()> {
+    let config = Config::load()?;
+    let saved = config.mounts.get(name).context("unknown saved mount")?;
+    if !saved.writable {
+        bail!("mount {name:?} is read-only; remount with --write");
+    }
+    if !MountLock::is_held(name) {
+        bail!("mount {name:?} is not running");
+    }
+    let token = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    );
+    use std::io::Write;
+    let path = config::run_file(name, "sync")?;
+    let temporary = config::run_file(name, &format!("sync-{token}.pending"))?;
+    let mut request = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .context("another sync request is pending")?;
+    request.write_all(token.as_bytes())?;
+    request.sync_all()?;
+    drop(request);
+    if let Err(error) = std::fs::rename(&temporary, &path) {
+        let _ = std::fs::remove_file(temporary);
+        return Err(error).context("another sync request is pending");
+    }
+    let report = config::run_file(name, &format!("synced-{token}"))?;
+    let deadline = Instant::now() + REFRESH_WAIT;
+    loop {
+        if let Ok(outcome) = std::fs::read_to_string(&report) {
+            let _ = std::fs::remove_file(&report);
+            if let Some(error) = outcome.strip_prefix("error: ") {
+                bail!("{error}");
+            }
+            println!("{outcome}");
+            return Ok(());
+        }
+        if !MountLock::is_held(name) {
+            bail!("mount stopped; pending changes were retained");
+        }
+        if Instant::now() >= deadline {
+            bail!("sync timed out; pending changes were retained");
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 pub fn refresh(name: &str) -> anyhow::Result<()> {

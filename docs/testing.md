@@ -1,6 +1,6 @@
 # Integration tests
 
-`tests/cli.rs` and `tests/mount.rs` run the real `lazy-sshfs.exe` against an SSH server and
+`tests/cli.rs`, `tests/mount.rs`, and `tests/writeback.rs` run the real `lazy-sshfs.exe` against an SSH server and
 check the results through the file system, as any Windows app would see them. Without a
 server configured they skip (and pass), so plain `cargo test` always works.
 
@@ -21,6 +21,17 @@ cargo test
 Login must work without prompts (a key without a passphrase, or an agent), and the server
 needs bash and coreutils. The tests open many connections at once; they retry when sshd turns
 some away (`MaxStartups`).
+
+Writable-mount tests cover automatic upload after close, complete snapshots while a newer
+edit is made during upload, editor replacements, mapped names, conflict copies, symlink
+protection, and recovery after stopping the provider. Loopback SSH fixtures also run outage
+tests through a test-owned TCP relay: it cuts SSH without stopping the server, verifies
+offline edit/rename/delete queues, then reconnects or restarts the mount. Non-loopback fixtures
+skip those relay tests. Use an OpenSSH server for writable tests.
+
+Unit tests exercise packet limits, pipelined write failures, close failures, unavailable
+atomic replacement, lost commit replies, legacy mount modes, and SQLite transaction recovery.
+`cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` are also checked.
 
 ## A local server in WSL
 

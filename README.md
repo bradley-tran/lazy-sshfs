@@ -2,7 +2,8 @@
 
 Access files & directories on any ssh server directly in Windows Explorer using Windows Cloud Files API.
 
-Windows 11 only. Mounts are read-only for now.
+Windows 11 only. New mounts upload local changes automatically. Writable mounts require an
+SFTP server advertising `posix-rename@openssh.com` version 1 (including OpenSSH).
 
 ## Usage
 
@@ -10,6 +11,10 @@ Windows 11 only. Mounts are read-only for now.
 lazy-sshfs mount myserver:/srv/data    # until Ctrl+C; appears in Explorer's navigation pane
 lazy-sshfs mount myserver              # later: mounts the saved mount again
 lazy-sshfs refresh myserver            # pick up server changes (while it runs)
+lazy-sshfs status myserver             # mode, connection, pending changes and errors
+lazy-sshfs sync myserver               # rescan and wait for pending uploads
+lazy-sshfs mount myserver --read-only  # disable remote writes, saved for next time
+lazy-sshfs mount myserver --write      # enable writes on an existing mount
 lazy-sshfs list                        # mounts, and whether they are running
 lazy-sshfs unmount myserver            # removes the mount and deletes its local folder
 ```
@@ -19,7 +24,7 @@ The mount goes to `%USERPROFILE%\LazySSHFS\<name>`; `--name` and `--dir` overrid
 folder can't be inside AppData (`%TEMP%` included): Windows hides sync roots there.
 `ls`, `stat` and `cat` work on a remote path directly, without mounting.
 
-A mount is saved with its options (`-p`, `-o`, `--ssh`, `--dir`, `--refresh-every`) in
+A mount is saved with its options (`-p`, `-o`, `--ssh`, `--dir`, `--refresh-every`, write mode) in
 `%LOCALAPPDATA%\lazy-sshfs\mounts.toml`, so its name is enough next time; options given again
 replace the saved ones. Each mount logs to `%LOCALAPPDATA%\lazy-sshfs\logs\<name>.log`. Only
 one copy of a mount runs at a time.
@@ -42,6 +47,41 @@ touched, and files you changed locally are kept, not overwritten.
 - If the SSH connection drops, the mount reconnects by itself; meanwhile, files not yet
   downloaded fail to open.
 
+## Writes and recovery
+
+- Edit, create, rename, move within the mount, and delete files and folders normally. Changes
+  upload after roughly one second of inactivity, once a stable snapshot can be taken. A
+  successful application save is a local save; `sync <name>` waits for server confirmation.
+- Mounts saved by an older version stay read-only until you remount with `--write`. In
+  read-only mode local edits are retained, and remote deletes and renames are refused.
+- Uploads use a temporary file beside the destination and atomic replacement. Existing Unix
+  file permissions are preserved; new entries use the server's defaults. Whole files are
+  uploaded; permissions editing, hard-link preservation, and extended attributes are not
+  supported. Moves outside the mount are refused; copy files across the boundary instead.
+- While SSH is disconnected, downloaded files can be edited and local changes queue. Deletes
+  and renames also queue while the provider is running. Offline folder deletion requires a
+  complete subtree inventory previously obtained online. Untouched remote folders stay lazy.
+- If the server changed too, it keeps its version and the local edit uploads as
+  `name (conflict <UTC timestamp>-<operation-id>).ext`. Conflicting deletes are cancelled;
+  conflicting renames retain local contents under a conflict name. There is no automatic merge.
+- Symlinks and paths through symlinked folders never receive remote writes, including deletes
+  and renames. Any local edits through them remain local and appear as synchronization errors.
+- Pending content is protected from refresh and "Free up space". Failed uploads retain their
+  snapshots and retry; `status` reports errors. Other independent files can continue syncing.
+- The durable catalog, operation journal, and staged snapshots live under
+  `%LOCALAPPDATA%\lazy-sshfs\writeback\<name>` (or `LAZY_SSHFS_STATE_DIR`). Keep that state and
+  the mount folder together when recovering a stopped mount. Restart it by name, resolve
+  reported errors, then run `sync`. Do not delete its journal to clear an error.
+- `unmount` refuses unsynchronized content or operations, including edits made while stopped.
+  `unmount <name> --discard-local` explicitly discards those changes and removes the local
+  folder and journal. Ctrl+C merely stops the provider and retains queued work.
+
+Conflict checks use file type, size, modification time, permissions, and a content hash when
+available from a complete download. SFTP v3 has no conditional replacement transaction:
+same-size changes within the server's timestamp resolution can be missed when no hash is
+available, and another writer can race the final check. Remote `fsync` is used when advertised;
+servers without it provide their normal acknowledged-write durability.
+
 ## Known issues
 
 - **"Free up space" / "Always keep on this device" missing.** Restart Explorer (Task Manager →
@@ -53,7 +93,8 @@ touched, and files you changed locally are kept, not overwritten.
   fails; the placeholder is then updated, and opening it again gets the new version.
 - **Server changes show up only after a refresh.** Until `refresh` (or `--refresh-every`),
   files already downloaded keep their old content and opened folders don't show new files.
-- **Local edits are kept but never uploaded**, since mounts are read-only.
+- **A pending upload is waiting for a file to close.** Close the writing application and run
+  `sync`; `status` shows any remaining error. Read-only mounts intentionally retain local edits.
 
 - **Host-key confirmation input is hidden.** When ssh asks "Are you sure you want to continue
   connecting (yes/no/[fingerprint])?" for a new host, what you type is not echoed. Typing `yes`

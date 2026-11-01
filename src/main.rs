@@ -8,6 +8,7 @@ mod provider;
 mod sftp;
 mod sync_root;
 mod transport;
+mod writeback;
 
 use std::{
     io::{self, BufWriter, Write},
@@ -65,13 +66,27 @@ enum Command {
         /// Re-list opened folders every this many seconds (0: only on `refresh`).
         #[arg(long, value_name = "SECS")]
         refresh_every: Option<u64>,
+        /// Enable automatic uploads (the default for new mounts).
+        #[arg(long, conflicts_with = "read_only")]
+        write: bool,
+        /// Keep local edits without sending remote mutations.
+        #[arg(long, conflicts_with = "write")]
+        read_only: bool,
     },
     /// Remove a mount and delete its local folder, including downloaded copies.
-    Unmount { name: String },
+    Unmount {
+        name: String,
+        #[arg(long)]
+        discard_local: bool,
+    },
     /// Show mounts and whether they are running.
     List,
     /// Bring a running mount's opened folders up to date with the server.
     Refresh { name: String },
+    /// Show mode, connection, pending changes, and synchronization errors.
+    Status { name: String },
+    /// Rescan and wait for pending changes to upload.
+    Sync { name: String },
     /// List a remote directory.
     Ls {
         /// [user@]host[:path]
@@ -134,18 +149,32 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             name,
             dir,
             refresh_every,
+            write,
+            read_only,
         } => {
             return mounts::mount(MountArgs {
                 target: target.clone(),
                 name: name.clone(),
                 dir: dir.clone(),
                 refresh_every: *refresh_every,
+                writable: if *write {
+                    Some(true)
+                } else if *read_only {
+                    Some(false)
+                } else {
+                    None
+                },
                 ssh: opts,
             });
         }
-        Command::Unmount { name } => return mounts::unmount(name),
+        Command::Unmount {
+            name,
+            discard_local,
+        } => return mounts::unmount(name, *discard_local),
         Command::List => return mounts::list(),
         Command::Refresh { name } => return mounts::refresh(name),
+        Command::Status { name } => return mounts::status(name),
+        Command::Sync { name } => return mounts::sync(name),
         Command::Ls { remote, .. } | Command::Stat { remote } | Command::Cat { remote, .. } => {
             remote
         }
@@ -182,6 +211,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         | Command::Unmount { .. }
         | Command::List
         | Command::Refresh { .. } => {
+            unreachable!()
+        }
+        Command::Status { .. } | Command::Sync { .. } => {
             unreachable!()
         }
     }

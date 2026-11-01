@@ -21,6 +21,13 @@ struct FakeServer {
     /// Hang up after this many requests.
     hang_up_after: Option<usize>,
     advertise_limits: Option<u64>,
+    write_limit: Option<u64>,
+    packet_limit: Option<u64>,
+    atomic_rename: bool,
+    fail_write: Option<usize>,
+    fail_close: bool,
+    lose_rename_reply: bool,
+    attrs: HashMap<Vec<u8>, Attrs>,
 }
 
 impl FakeServer {
@@ -36,7 +43,7 @@ impl FakeServer {
         Sftp::new(client_read, client_write).unwrap()
     }
 
-    fn serve(self, r: &mut impl Read, w: &mut impl Write) {
+    fn serve(mut self, r: &mut impl Read, w: &mut impl Write) {
         let mut send = |packet: PacketWriter| w.write_all(&packet.finish()).and_then(|_| w.flush());
         let Ok((FXP_INIT, _)) = read_packet(r) else {
             return;
@@ -46,11 +53,19 @@ impl FakeServer {
         if self.advertise_limits.is_some() {
             version.bytes(b"limits@openssh.com").bytes(b"1");
         }
+        if self.atomic_rename {
+            version
+                .bytes(b"posix-rename@openssh.com")
+                .bytes(b"1")
+                .bytes(b"fsync@openssh.com")
+                .bytes(b"1");
+        }
         send(version).unwrap();
 
         let mut handles: HashMap<Vec<u8>, (Vec<u8>, usize)> = HashMap::new();
         let mut held_read: Option<PacketWriter> = None;
         let mut served = 0;
+        let mut writes = 0;
         while let Ok((packet_type, body)) = read_packet(r) {
             served += 1;
             if self.hang_up_after.is_some_and(|n| served > n) {
@@ -64,17 +79,47 @@ impl FakeServer {
                 p
             };
             let reply = match packet_type {
-                FXP_EXTENDED => {
-                    let mut p = PacketWriter::new(FXP_EXTENDED_REPLY);
-                    p.u32(id)
-                        .u64(256 * 1024)
-                        .u64(self.advertise_limits.unwrap())
-                        .u64(0)
-                        .u64(0);
-                    p
-                }
+                FXP_EXTENDED => match req.bytes().unwrap() {
+                    b"limits@openssh.com" => {
+                        let mut p = PacketWriter::new(FXP_EXTENDED_REPLY);
+                        p.u32(id)
+                            .u64(self.packet_limit.unwrap_or(256 * 1024))
+                            .u64(self.advertise_limits.unwrap())
+                            .u64(self.write_limit.unwrap_or(0))
+                            .u64(0);
+                        p
+                    }
+                    b"fsync@openssh.com" => status(FX_OK),
+                    b"posix-rename@openssh.com" => {
+                        let from = req.bytes().unwrap().to_vec();
+                        let to = req.bytes().unwrap().to_vec();
+                        if let Some(data) = self.files.remove(&from) {
+                            self.files.insert(to.clone(), data);
+                            if let Some(attrs) = self.attrs.remove(&from) {
+                                self.attrs.insert(to, attrs);
+                            }
+                            if self.lose_rename_reply {
+                                return;
+                            }
+                            status(FX_OK)
+                        } else {
+                            status(FX_NO_SUCH_FILE)
+                        }
+                    }
+                    _ => status(8),
+                },
                 FXP_OPEN | FXP_OPENDIR => {
                     let path = req.bytes().unwrap().to_vec();
+                    if packet_type == FXP_OPEN {
+                        let flags = req.u32().unwrap();
+                        if flags & FXF_CREAT != 0 {
+                            if flags & FXF_EXCL != 0 && self.files.contains_key(&path) {
+                                send(status(4)).unwrap();
+                                continue;
+                            }
+                            self.files.entry(path.clone()).or_default();
+                        }
+                    }
                     let exists = if packet_type == FXP_OPEN {
                         self.files.contains_key(&path)
                     } else {
@@ -138,19 +183,83 @@ impl FakeServer {
                 }
                 FXP_CLOSE => {
                     handles.remove(req.bytes().unwrap());
+                    status(if self.fail_close { 4 } else { FX_OK })
+                }
+                FXP_STAT | FXP_LSTAT => {
+                    let path = req.bytes().unwrap();
+                    match self.files.get(path) {
+                        Some(data) => {
+                            let mut p = PacketWriter::new(FXP_ATTRS);
+                            p.u32(id);
+                            let mut attrs = self.attrs.get(path).cloned().unwrap_or(Attrs {
+                                permissions: Some(0o100644),
+                                ..Attrs::default()
+                            });
+                            attrs.size = Some(data.len() as u64);
+                            attrs.write(&mut p);
+                            p
+                        }
+                        None => status(FX_NO_SUCH_FILE),
+                    }
+                }
+                FXP_WRITE => {
+                    let handle = req.bytes().unwrap();
+                    let offset = req.u64().unwrap() as usize;
+                    let data = req.bytes().unwrap();
+                    writes += 1;
+                    if self.fail_write == Some(writes) {
+                        status(FX_PERMISSION_DENIED)
+                    } else {
+                        if let Some(limit) = self.write_limit {
+                            assert!(data.len() as u64 <= limit);
+                        }
+                        if let Some(limit) = self.packet_limit {
+                            assert!(body.len() as u64 + 5 <= limit);
+                        }
+                        let file = self.files.get_mut(&handles[handle].0).unwrap();
+                        file.resize(file.len().max(offset + data.len()), 0);
+                        file[offset..offset + data.len()].copy_from_slice(data);
+                        status(FX_OK)
+                    }
+                }
+                FXP_FSETSTAT => {
+                    let handle = req.bytes().unwrap();
+                    let attrs = Attrs::parse(&mut req).unwrap();
+                    self.attrs.insert(handles[handle].0.clone(), attrs);
                     status(FX_OK)
                 }
-                FXP_STAT => match self.files.get(req.bytes().unwrap()) {
-                    Some(data) => {
-                        let mut p = PacketWriter::new(FXP_ATTRS);
-                        p.u32(id)
-                            .u32(0x1 | 0x4)
-                            .u64(data.len() as u64)
-                            .u32(0o100644);
-                        p
+                FXP_RENAME => {
+                    let from = req.bytes().unwrap().to_vec();
+                    let to = req.bytes().unwrap().to_vec();
+                    if self.files.contains_key(&to) {
+                        status(4)
+                    } else if let Some(data) = self.files.remove(&from) {
+                        self.files.insert(to, data);
+                        status(FX_OK)
+                    } else {
+                        status(FX_NO_SUCH_FILE)
                     }
-                    None => status(FX_NO_SUCH_FILE),
-                },
+                }
+                FXP_REMOVE => {
+                    if self.files.remove(req.bytes().unwrap()).is_some() {
+                        status(FX_OK)
+                    } else {
+                        status(FX_NO_SUCH_FILE)
+                    }
+                }
+                FXP_MKDIR => {
+                    self.dirs.insert(req.bytes().unwrap().to_vec(), vec![]);
+                    status(FX_OK)
+                }
+                FXP_RMDIR => {
+                    let path = req.bytes().unwrap();
+                    if self.dirs.get(path).is_some_and(Vec::is_empty) {
+                        self.dirs.remove(path);
+                        status(FX_OK)
+                    } else {
+                        status(4)
+                    }
+                }
                 _ => status(8), // OP_UNSUPPORTED
             };
             if send(reply).is_err() {
@@ -226,7 +335,7 @@ fn uses_advertised_read_limit() {
         ..Default::default()
     }
     .start();
-    assert_eq!(capped.read_len(), MAX_READ_LEN);
+    assert_eq!(capped.read_len(), MAX_READ_LEN.min(256 * 1024 - 13));
 }
 
 #[test]
@@ -280,4 +389,95 @@ fn hang_up_fails_pending_and_later_requests() {
     ));
     assert!(matches!(sftp.open_read(b"/f"), Err(Error::Disconnected(_))));
     assert!(sftp.disconnected().is_some());
+}
+
+#[test]
+fn uploads_with_small_server_limits_and_atomic_replace() {
+    let sftp = FakeServer {
+        advertise_limits: Some(32768),
+        write_limit: Some(511),
+        packet_limit: Some(550),
+        atomic_rename: true,
+        ..Default::default()
+    }
+    .with_file("/dest", b"old".to_vec())
+    .start();
+    let bytes = pattern(100_003);
+    let handle = sftp.create(b"/tmp").unwrap();
+    assert!(
+        sftp.create(b"/tmp").is_err(),
+        "exclusive create must not truncate"
+    );
+    assert_eq!(
+        sftp.write_from(&handle, bytes.as_slice(), 16).unwrap(),
+        bytes.len() as u64
+    );
+    sftp.fsetstat(
+        &handle,
+        &Attrs {
+            permissions: Some(0o100640),
+            atime: Some(1),
+            mtime: Some(2),
+            ..Attrs::default()
+        },
+    )
+    .unwrap();
+    sftp.fsync(&handle).unwrap();
+    sftp.close(handle).unwrap();
+    assert!(sftp.rename(b"/tmp", b"/dest", false).is_err());
+    sftp.rename(b"/tmp", b"/dest", true).unwrap();
+    assert_eq!(
+        collect_range(&sftp, "/dest", 0..bytes.len() as u64, 4).unwrap(),
+        bytes
+    );
+    assert_eq!(sftp.stat(b"/dest").unwrap().permissions, Some(0o100640));
+}
+
+#[test]
+fn write_failures_are_not_hidden_by_later_successful_replies() {
+    let sftp = FakeServer {
+        fail_write: Some(2),
+        ..Default::default()
+    }
+    .start();
+    let handle = sftp.create(b"/tmp").unwrap();
+    assert!(
+        sftp.write_from(&handle, pattern(400_000).as_slice(), 16)
+            .unwrap_err()
+            .is_permission_denied()
+    );
+    sftp.close(handle).unwrap();
+    assert!(
+        sftp.stat(b"/tmp").is_ok(),
+        "session remains usable after draining replies"
+    );
+}
+
+#[test]
+fn empty_files_close_errors_and_unsupported_atomic_rename() {
+    let sftp = FakeServer {
+        fail_close: true,
+        ..Default::default()
+    }
+    .start();
+    let handle = sftp.create(b"/empty").unwrap();
+    assert_eq!(sftp.write_from(&handle, &b""[..], 16).unwrap(), 0);
+    assert!(sftp.close(handle).is_err());
+    assert!(sftp.rename(b"/empty", b"/dest", true).is_err());
+    assert_eq!(sftp.stat(b"/empty").unwrap().size, Some(0));
+}
+
+#[test]
+fn lost_commit_reply_is_reported_as_ambiguous() {
+    let sftp = FakeServer {
+        atomic_rename: true,
+        lose_rename_reply: true,
+        ..Default::default()
+    }
+    .with_file("/tmp", b"uploaded".to_vec())
+    .start();
+    assert!(matches!(
+        sftp.rename(b"/tmp", b"/dest", true),
+        Err(Error::Disconnected(_))
+    ));
 }

@@ -116,6 +116,8 @@ pub struct Sftp {
     inner: Arc<Inner>,
     extensions: HashMap<String, Vec<u8>>,
     read_len: u32,
+    write_len: u32,
+    packet_len: usize,
 }
 
 impl Sftp {
@@ -165,11 +167,23 @@ impl Sftp {
             inner,
             extensions,
             read_len: DEFAULT_READ_LEN,
+            write_len: DEFAULT_READ_LEN,
+            packet_len: MAX_PACKET,
         };
-        if sftp.extensions.contains_key("limits@openssh.com") {
+        if sftp.supports("limits@openssh.com") {
             let limits = sftp.limits()?;
             if limits.max_read_len > 0 {
                 sftp.read_len = limits.max_read_len.min(MAX_READ_LEN as u64) as u32;
+            }
+            if limits.max_write_len > 0 {
+                sftp.write_len = limits.max_write_len.min(MAX_READ_LEN as u64) as u32;
+            }
+            if limits.max_packet_len > 0 {
+                sftp.packet_len = limits.max_packet_len.min(MAX_PACKET as u64) as usize;
+                sftp.read_len = sftp
+                    .read_len
+                    .min(sftp.packet_len.saturating_sub(13) as u32)
+                    .max(1);
             }
         }
         Ok(sftp)
@@ -255,6 +269,118 @@ impl Sftp {
         })?)?)
     }
 
+    pub fn supports(&self, extension: &str) -> bool {
+        self.extensions.get(extension).is_some_and(|v| v == b"1")
+    }
+
+    /// Never truncates an existing destination: uploads are staged under unique names.
+    pub fn create(&self, path: &[u8]) -> Result<Handle> {
+        self.call_handle(self.send(FXP_OPEN, |w| {
+            w.bytes(path).u32(FXF_WRITE | FXF_CREAT | FXF_EXCL).u32(0);
+        })?)
+    }
+
+    pub fn open_write(&self, path: &[u8]) -> Result<Handle> {
+        self.call_handle(self.send(FXP_OPEN, |w| {
+            w.bytes(path).u32(FXF_WRITE).u32(0);
+        })?)
+    }
+
+    pub fn write_from(
+        &self,
+        handle: &Handle,
+        mut source: impl Read,
+        max_inflight: usize,
+    ) -> Result<u64> {
+        let overhead = 25 + handle.0.len();
+        let chunk = (self.write_len as usize).min(self.packet_len.saturating_sub(overhead));
+        if chunk == 0 {
+            return Err(Error::Protocol(
+                "server packet limit is too small for WRITE".into(),
+            ));
+        }
+        let mut buf = vec![0; chunk];
+        let mut pending = VecDeque::new();
+        let mut offset = 0;
+        let result = (|| {
+            loop {
+                let n = source.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                pending.push_back(self.send(FXP_WRITE, |w| {
+                    w.bytes(&handle.0).u64(offset).bytes(&buf[..n]);
+                })?);
+                offset += n as u64;
+                if pending.len() >= max_inflight.clamp(1, 64) {
+                    parse_status(self.wait(pending.pop_front().unwrap())?)?;
+                }
+            }
+            Ok(())
+        })();
+        let mut outcome = result;
+        for waiter in pending {
+            let reply = self.wait(waiter).and_then(parse_status);
+            if outcome.is_ok() {
+                outcome = reply;
+            }
+        }
+        outcome.map(|_| offset)
+    }
+
+    pub fn fsetstat(&self, handle: &Handle, attrs: &Attrs) -> Result<()> {
+        parse_status(self.wait(self.send(FXP_FSETSTAT, |w| {
+            w.bytes(&handle.0);
+            attrs.write(w);
+        })?)?)
+    }
+
+    pub fn fsync(&self, handle: &Handle) -> Result<()> {
+        if !self.supports("fsync@openssh.com") {
+            return Ok(());
+        }
+        parse_status(self.wait(self.send(FXP_EXTENDED, |w| {
+            w.bytes(b"fsync@openssh.com").bytes(&handle.0);
+        })?)?)
+    }
+
+    pub fn mkdir(&self, path: &[u8]) -> Result<()> {
+        parse_status(self.wait(self.send(FXP_MKDIR, |w| {
+            w.bytes(path).u32(0);
+        })?)?)
+    }
+
+    pub fn remove(&self, path: &[u8]) -> Result<()> {
+        self.path_status(FXP_REMOVE, path)
+    }
+    pub fn rmdir(&self, path: &[u8]) -> Result<()> {
+        self.path_status(FXP_RMDIR, path)
+    }
+
+    fn path_status(&self, kind: u8, path: &[u8]) -> Result<()> {
+        parse_status(self.wait(self.send(kind, |w| {
+            w.bytes(path);
+        })?)?)
+    }
+
+    /// Standard v3 rename refuses existing destinations; replacement requires the extension.
+    pub fn rename(&self, from: &[u8], to: &[u8], replace: bool) -> Result<()> {
+        if replace && !self.supports("posix-rename@openssh.com") {
+            return Err(Error::Protocol(
+                "atomic replacement requires posix-rename@openssh.com v1".into(),
+            ));
+        }
+        parse_status(self.wait(self.send(
+            if replace { FXP_EXTENDED } else { FXP_RENAME },
+            |w| {
+                if replace {
+                    w.bytes(b"posix-rename@openssh.com");
+                }
+                w.bytes(from).bytes(to);
+            },
+        )?)?)
+    }
+
     /// One READ request. Returns `None` at end of file; may return fewer bytes than asked.
     pub fn read_at(&self, handle: &Handle, offset: u64, len: u32) -> Result<Option<Vec<u8>>> {
         parse_data(self.wait(self.send_read(handle, offset, len)?)?)
@@ -314,8 +440,10 @@ impl Sftp {
         }
         let mut r = PacketReader::new(&body);
         Ok(Limits {
-            _max_packet_len: r.u64()?,
+            max_packet_len: r.u64()?,
             max_read_len: r.u64()?,
+            max_write_len: r.u64()?,
+            _max_open_handles: r.u64()?,
         })
     }
 
@@ -361,6 +489,12 @@ impl Sftp {
         w.u32(id);
         fields(&mut w);
         let packet = w.finish();
+        if packet.len() > self.packet_len {
+            self.inner.pending.lock().unwrap().waiters.remove(&id);
+            return Err(Error::Protocol(
+                "request exceeds server packet limit".into(),
+            ));
+        }
         let written = {
             let mut writer = self.inner.writer.lock().unwrap();
             writer.write_all(&packet).and_then(|_| writer.flush())
@@ -379,8 +513,10 @@ impl Sftp {
 }
 
 struct Limits {
-    _max_packet_len: u64,
+    max_packet_len: u64,
     max_read_len: u64,
+    max_write_len: u64,
+    _max_open_handles: u64,
 }
 
 fn read_packet(r: &mut impl Read) -> Result<(u8, Vec<u8>)> {

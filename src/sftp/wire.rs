@@ -7,11 +7,17 @@ pub const FXP_VERSION: u8 = 2;
 pub const FXP_OPEN: u8 = 3;
 pub const FXP_CLOSE: u8 = 4;
 pub const FXP_READ: u8 = 5;
+pub const FXP_WRITE: u8 = 6;
 pub const FXP_LSTAT: u8 = 7;
+pub const FXP_FSETSTAT: u8 = 10;
 pub const FXP_OPENDIR: u8 = 11;
 pub const FXP_READDIR: u8 = 12;
+pub const FXP_REMOVE: u8 = 13;
+pub const FXP_MKDIR: u8 = 14;
+pub const FXP_RMDIR: u8 = 15;
 pub const FXP_REALPATH: u8 = 16;
 pub const FXP_STAT: u8 = 17;
+pub const FXP_RENAME: u8 = 18;
 pub const FXP_READLINK: u8 = 19;
 pub const FXP_STATUS: u8 = 101;
 pub const FXP_HANDLE: u8 = 102;
@@ -27,6 +33,9 @@ pub const FX_NO_SUCH_FILE: u32 = 2;
 pub const FX_PERMISSION_DENIED: u32 = 3;
 
 pub const FXF_READ: u32 = 0x1;
+pub const FXF_WRITE: u32 = 0x2;
+pub const FXF_CREAT: u32 = 0x8;
+pub const FXF_EXCL: u32 = 0x20;
 
 const ATTR_SIZE: u32 = 0x1;
 const ATTR_UIDGID: u32 = 0x2;
@@ -116,7 +125,7 @@ pub enum FileType {
     Unknown,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Attrs {
     pub size: Option<u64>,
     pub uid: Option<u32>,
@@ -127,6 +136,35 @@ pub struct Attrs {
 }
 
 impl Attrs {
+    pub fn write(&self, w: &mut PacketWriter) {
+        let mut flags = 0;
+        if self.size.is_some() {
+            flags |= ATTR_SIZE;
+        }
+        if self.uid.is_some() && self.gid.is_some() {
+            flags |= ATTR_UIDGID;
+        }
+        if self.permissions.is_some() {
+            flags |= ATTR_PERMISSIONS;
+        }
+        if self.atime.is_some() && self.mtime.is_some() {
+            flags |= ATTR_ACMODTIME;
+        }
+        w.u32(flags);
+        if let Some(v) = self.size {
+            w.u64(v);
+        }
+        if flags & ATTR_UIDGID != 0 {
+            w.u32(self.uid.unwrap()).u32(self.gid.unwrap());
+        }
+        if let Some(v) = self.permissions {
+            w.u32(v);
+        }
+        if flags & ATTR_ACMODTIME != 0 {
+            w.u32(self.atime.unwrap()).u32(self.mtime.unwrap());
+        }
+    }
+
     pub fn parse(r: &mut PacketReader) -> Result<Self, Error> {
         let flags = r.u32()?;
         let mut attrs = Attrs::default();

@@ -169,7 +169,12 @@ impl RemoteDir<'_> {
 
 impl Drop for RemoteDir<'_> {
     fn drop(&mut self) {
-        _ = std::panic::catch_unwind(|| self.server.run(&format!("rm -rf '{}'", self.path)));
+        _ = std::panic::catch_unwind(|| {
+            self.server.run(&format!(
+                "chmod -R u+rwX '{}' 2>/dev/null; rm -rf '{}'",
+                self.path, self.path
+            ))
+        });
     }
 }
 
@@ -221,6 +226,7 @@ pub struct Mount<'a> {
     pub state: PathBuf,
     console: PathBuf,
     child: Option<Child>,
+    unmounted: bool,
     // Dropped after `drop` unmounts.
     _scratch: LocalDir,
     _parent: LocalDir,
@@ -238,6 +244,7 @@ impl<'a> Mount<'a> {
             console: scratch.0.join("console.log"),
             name,
             child: None,
+            unmounted: false,
             _scratch: scratch,
             _parent: parent,
         };
@@ -315,6 +322,12 @@ impl<'a> Mount<'a> {
         }
     }
 
+    pub fn unmount_clean(&mut self) {
+        self.kill();
+        stdout(&self.cli(&["unmount", &self.name]));
+        self.unmounted = true;
+    }
+
     /// The ssh.exe this mount is running, if any.
     pub fn ssh_pid(&self) -> Option<u32> {
         let script = format!(
@@ -336,8 +349,14 @@ impl<'a> Mount<'a> {
 
 impl Drop for Mount<'_> {
     fn drop(&mut self) {
+        if self.unmounted {
+            return;
+        }
+        if thread::panicking() {
+            eprintln!("mount console:\n{}", self.console());
+        }
         self.kill();
-        let out = self.cli(&["unmount", &self.name]);
+        let out = self.cli(&["unmount", &self.name, "--discard-local"]);
         if thread::panicking() {
             return;
         }
