@@ -199,8 +199,12 @@ pub fn mount(name: &str) -> anyhow::Result<Option<Mount>> {
         return Ok(None);
     }
     let info = lookup(|| id.info())?;
+    // Registry keys are case-insensitive. Return the stored spelling so callers can
+    // reject a second mount whose name would share runtime files with this one.
+    let registered_id = info.id().to_os_string().to_string_lossy().into_owned();
+    let registered_name = registered_id.splitn(3, '!').nth(2).unwrap_or(name);
     Ok(Some(Mount {
-        name: name.to_string(),
+        name: registered_name.to_string(),
         path: info.path(),
         source: MountSource::decode(&info.blob()),
     }))

@@ -24,6 +24,25 @@ The mount goes to `%USERPROFILE%\LazySSHFS\<name>`; `--name` and `--dir` overrid
 folder can't be inside AppData (`%TEMP%` included): Windows hides sync roots there.
 `ls`, `stat` and `cat` work on a remote path directly, without mounting.
 
+With an explicit username, the default name is `user@host`, so different accounts on the
+same host can run in separate terminals:
+
+```
+lazy-sshfs mount alice@server:/data  # name: alice@server; folder: LazySSHFS\alice@server
+lazy-sshfs mount bob@server:/data    # name: bob@server; folder: LazySSHFS\bob@server
+lazy-sshfs mount alice@server       # later: resume its saved path and options
+lazy-sshfs status bob@server
+```
+
+Without an explicit username, the default name remains the hostname or SSH alias. Accounts
+selected through SSH configuration or `-o User=...` need distinct aliases or `--name` values.
+Ports and remote paths do not affect the default name; use `--name` for multiple mounts of
+the same account. Names that differ only in case cannot coexist on Windows.
+
+Existing mounts keep their names and folders. Repeating the exact remote of an old
+hostname-named mount reuses it, unless an account-qualified mount already exists. Its saved
+name still resumes it as before. No cached files or queued edits are moved during upgrade.
+
 A mount is saved with its options (`-p`, `-o`, `--ssh`, `--dir`, `--refresh-every`, write mode) in
 `%LOCALAPPDATA%\lazy-sshfs\mounts.toml`, so its name is enough next time; options given again
 replace the saved ones. Each mount logs to `%LOCALAPPDATA%\lazy-sshfs\logs\<name>.log`. Only

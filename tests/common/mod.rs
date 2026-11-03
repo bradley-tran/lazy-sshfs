@@ -58,6 +58,31 @@ pub struct Server {
 }
 
 impl Server {
+    /// Optional second account on the same host, using the primary SSH settings.
+    pub fn second_account(&self) -> Option<Server> {
+        let destination = env::var("LAZY_SSHFS_TEST_REMOTE_2").ok()?;
+        let (first_user, first_host) = self
+            .destination
+            .rsplit_once('@')
+            .expect("LAZY_SSHFS_TEST_REMOTE must include user@host for the two-account test");
+        let (second_user, second_host) = destination
+            .rsplit_once('@')
+            .expect("LAZY_SSHFS_TEST_REMOTE_2 must include user@host");
+        assert_eq!(
+            first_host, second_host,
+            "account fixtures must use the same host"
+        );
+        assert_ne!(
+            first_user, second_user,
+            "account fixtures need distinct usernames"
+        );
+        Some(Server {
+            destination,
+            port: self.port,
+            options: self.options.clone(),
+        })
+    }
+
     /// `LAZY_SSHFS_TEST_REMOTE` (required), `LAZY_SSHFS_TEST_PORT`, and
     /// `LAZY_SSHFS_TEST_OPTIONS` (ssh `-o` options separated by `;`).
     pub fn from_env() -> Option<Server> {
@@ -235,12 +260,46 @@ pub struct Mount<'a> {
 impl<'a> Mount<'a> {
     pub fn start(server: &'a Server, remote: &RemoteDir, test: &str, extra: &[&str]) -> Mount<'a> {
         let name = unique_name(test);
-        let scratch = LocalDir::new(&name);
-        let parent = LocalDir::for_mount(&name);
+        Self::start_in(server, remote, test, Some(&name), None, extra)
+    }
+
+    /// Share saved mounts/runtime state; omit `name` to exercise the default naming.
+    pub fn start_in(
+        server: &'a Server,
+        remote: &RemoteDir,
+        test: &str,
+        name: Option<&str>,
+        state: Option<&Path>,
+        extra: &[&str],
+    ) -> Mount<'a> {
+        let scratch_name = unique_name(test);
+        let explicit_name = name.is_some();
+        let name = name.map(str::to_owned).unwrap_or_else(|| {
+            server
+                .destination
+                .chars()
+                .filter(|c| !matches!(c, '[' | ']'))
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@') {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect()
+        });
+        assert!(
+            !is_registered(&name),
+            "test mount {name:?} already exists; refusing to touch it"
+        );
+        let scratch = LocalDir::new(&scratch_name);
+        let parent = LocalDir::for_mount(&scratch_name);
         let mut mount = Mount {
             server,
             dir: parent.0.join("mount"),
-            state: scratch.0.join("state"),
+            state: state
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| scratch.0.join("state")),
             console: scratch.0.join("console.log"),
             name,
             child: None,
@@ -251,7 +310,10 @@ impl<'a> Mount<'a> {
         let remote = remote.remote();
         let name = mount.name.clone();
         let dir = mount.dir.to_string_lossy().into_owned();
-        let mut args = vec!["mount", &remote, "--name", &name, "--dir", &dir];
+        let mut args = vec!["mount", &remote, "--dir", &dir];
+        if explicit_name {
+            args.extend(["--name", &name]);
+        }
         args.extend_from_slice(extra);
         mount.spawn(&args);
         mount
@@ -387,7 +449,9 @@ pub fn is_registered(name: &str) -> bool {
     String::from_utf8_lossy(&out.stdout).lines().any(|key| {
         key.starts_with(r"HKEY_LOCAL_MACHINE\")
             && key.contains("\\LazySSHFS!")
-            && key.ends_with(&format!("!{name}"))
+            && key
+                .to_lowercase()
+                .ends_with(&format!("!{}", name.to_lowercase()))
     })
 }
 

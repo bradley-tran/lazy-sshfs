@@ -54,10 +54,12 @@ enum Command {
     ///
     /// The mount is saved: next time `mount <name>` is enough. Options given again (-p, -o,
     /// --ssh, --dir, --refresh-every) replace the saved ones.
+    /// Explicit accounts get separate names: alice@server and bob@server.
+    /// An old hostname-named mount is reused when its saved remote matches exactly.
     Mount {
         /// A saved mount's name, or [user@]host[:path] for a new one.
         target: String,
-        /// Name for a new mount (default: the host).
+        /// Name for a new mount (default: user@host when explicit, otherwise host).
         #[arg(long)]
         name: Option<String>,
         /// Local folder (default: %USERPROFILE%\LazySSHFS\<name>).

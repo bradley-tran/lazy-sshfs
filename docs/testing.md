@@ -13,6 +13,7 @@ logs go to a temporary state folder (`LAZY_SSHFS_STATE_DIR`), not your real one.
 
 ```powershell
 $env:LAZY_SSHFS_TEST_REMOTE  = "me@127.0.0.1"     # required
+$env:LAZY_SSHFS_TEST_REMOTE_2 = "other@127.0.0.1" # optional second account, same host
 $env:LAZY_SSHFS_TEST_PORT    = "2222"             # optional
 $env:LAZY_SSHFS_TEST_OPTIONS = "UserKnownHostsFile=C:\path\known_hosts"  # optional, ;-separated
 cargo test
@@ -21,6 +22,13 @@ cargo test
 Login must work without prompts (a key without a passphrase, or an agent), and the server
 needs bash and coreutils. The tests open many connections at once; they retry when sshd turns
 some away (`MaxStartups`).
+
+The optional second account uses the same port and SSH options and must also log in without
+prompts. Its test mounts both accounts without `--name` in one state directory and checks
+independent registrations, logs, locks, journals, management commands, restart, and unmount.
+Use ordinary usernames and a hostname, SSH alias, or bracketed IPv6 address. The test refuses
+to use a default name already registered on this Windows account. Without the second fixture,
+the primary server still exercises shared-state isolation with explicit account-shaped names.
 
 Writable-mount tests cover automatic upload after close, complete snapshots while a newer
 edit is made during upload, editor replacements, mapped names, conflict copies, symlink

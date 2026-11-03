@@ -305,3 +305,139 @@ fn saved_mount_runs_once_and_comes_back_by_name() {
     );
     assert_eq!(read(&mount.path("sub/deeper/leaf.txt")), "deep\n");
 }
+
+fn check_shared_mounts(first: &mut Mount<'_>, second: &mut Mount<'_>) {
+    assert_eq!(first.state, second.state);
+    assert_ne!(first.name, second.name);
+    assert_ne!(first.dir, second.dir);
+    for mount in [&*first, &*second] {
+        assert!(common::is_registered(&mount.name));
+        assert!(
+            mount
+                .state
+                .join("logs")
+                .join(format!("{}.log", mount.name))
+                .exists()
+        );
+        assert!(
+            mount
+                .state
+                .join("run")
+                .join(format!("{}.lock", mount.name))
+                .exists()
+        );
+        assert!(
+            mount
+                .state
+                .join("writeback")
+                .join(&mount.name)
+                .join("state.sqlite")
+                .exists()
+        );
+        let again = mount.cli(&["mount", &mount.name]);
+        assert!(!again.status.success());
+        assert!(
+            stderr(&again).contains("already running"),
+            "{}",
+            stderr(&again)
+        );
+        let status = stdout(&mount.cli(&["status", &mount.name]));
+        assert!(status.starts_with(&format!("{}:", mount.name)), "{status}");
+    }
+    let list = stdout(&first.cli(&["list"]));
+    for mount in [&*first, &*second] {
+        assert!(
+            list.lines()
+                .any(|line| line.starts_with(&mount.name) && line.contains("running")),
+            "{list}"
+        );
+    }
+    assert_eq!(read(&first.path("plain.txt")), "first account\n");
+    assert_eq!(read(&second.path("plain.txt")), "second account\n");
+
+    // Management requests and uploads must reach only the selected mount.
+    fs::write(first.path("plain.txt"), "first account edited\n").unwrap();
+    stdout(&first.cli(&["sync", &first.name]));
+    stdout(&second.cli(&["refresh", &second.name]));
+    assert_eq!(read(&second.path("plain.txt")), "second account\n");
+
+    first.kill();
+    let name = first.name.clone();
+    first.spawn(&["mount", &name]);
+    assert!(
+        first
+            .console()
+            .contains("reusing the existing registration")
+    );
+    assert_eq!(read(&first.path("plain.txt")), "first account edited\n");
+    first.unmount_clean();
+    assert!(!common::is_registered(&first.name));
+    assert!(common::is_registered(&second.name));
+    assert_eq!(read(&second.path("plain.txt")), "second account\n");
+    stdout(&second.cli(&["sync", &second.name]));
+    second.unmount_clean();
+}
+
+#[test]
+fn account_labels_run_independently_in_shared_state() {
+    let server = server_or_skip!();
+    let first_remote = server.scratch();
+    let second_remote = server.scratch();
+    first_remote.run("printf 'first account\\n' > plain.txt");
+    second_remote.run("printf 'second account\\n' > plain.txt");
+    let state = common::LocalDir::new(&common::unique_name("shared-state"));
+    let first_name = format!("alice@{}", common::unique_name("host"));
+    let second_name = format!("bob@{}", first_name.split_once('@').unwrap().1);
+    let mut first = Mount::start_in(
+        &server,
+        &first_remote,
+        "first",
+        Some(&first_name),
+        Some(&state.0),
+        &[],
+    );
+    let mut second = Mount::start_in(
+        &server,
+        &second_remote,
+        "second",
+        Some(&second_name),
+        Some(&state.0),
+        &[],
+    );
+    check_shared_mounts(&mut first, &mut second);
+    assert_eq!(first_remote.run("cat plain.txt"), b"first account edited\n");
+    assert_eq!(second_remote.run("cat plain.txt"), b"second account\n");
+}
+
+#[test]
+fn two_accounts_on_one_host_get_independent_default_mounts() {
+    let server = server_or_skip!();
+    let Some(second_server) = server.second_account() else {
+        eprintln!("skipped: set LAZY_SSHFS_TEST_REMOTE_2 to another user@host on the same host");
+        return;
+    };
+    let first_remote = server.scratch();
+    let second_remote = second_server.scratch();
+    first_remote.run("printf 'first account\\n' > plain.txt");
+    second_remote.run("printf 'second account\\n' > plain.txt");
+    let state = common::LocalDir::new(&common::unique_name("two-accounts"));
+    let mut first = Mount::start_in(
+        &server,
+        &first_remote,
+        "first-account",
+        None,
+        Some(&state.0),
+        &[],
+    );
+    let mut second = Mount::start_in(
+        &second_server,
+        &second_remote,
+        "second-account",
+        None,
+        Some(&state.0),
+        &[],
+    );
+    check_shared_mounts(&mut first, &mut second);
+    assert_eq!(first_remote.run("cat plain.txt"), b"first account edited\n");
+    assert_eq!(second_remote.run("cat plain.txt"), b"second account\n");
+}

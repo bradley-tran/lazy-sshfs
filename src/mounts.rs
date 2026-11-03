@@ -254,15 +254,49 @@ pub fn mount(args: MountArgs) -> anyhow::Result<()> {
 
 /// Which saved mount `mount` means, or the new one it describes.
 fn resolve(config: &Config, args: &MountArgs) -> anyhow::Result<(String, MountConfig)> {
-    let plain_name = !args.target.contains([':', '@']);
-    if plain_name {
+    resolve_with(config, args, sync_root::mount)
+}
+
+/// Keep registry access injectable so resolution can be checked without registering roots.
+fn resolve_with(
+    config: &Config,
+    args: &MountArgs,
+    mut lookup: impl FnMut(&str) -> anyhow::Result<Option<sync_root::Mount>>,
+) -> anyhow::Result<(String, MountConfig)> {
+    let (name, saved) = resolve_candidate(config, args, &mut lookup)?;
+    for existing in config.mounts.keys() {
+        check_name_case(&name, existing)?;
+    }
+    if let Some(registered) = lookup(&name)? {
+        check_name_case(&name, &registered.name)?;
+    }
+    Ok((name, saved))
+}
+
+fn check_name_case(name: &str, existing: &str) -> anyhow::Result<()> {
+    if name != existing && name.to_lowercase() == existing.to_lowercase() {
+        bail!(
+            "mount name {name:?} differs only in case from {existing:?}; use the saved name, or pick another --name"
+        );
+    }
+    Ok(())
+}
+
+fn resolve_candidate(
+    config: &Config,
+    args: &MountArgs,
+    lookup: &mut impl FnMut(&str) -> anyhow::Result<Option<sync_root::Mount>>,
+) -> anyhow::Result<(String, MountConfig)> {
+    if args.name.is_none() {
         if let Some(saved) = config.mounts.get(&args.target) {
             return Ok((args.target.clone(), saved.clone()));
         }
         // Registered before mounts were saved: adopt the registration.
-        if let Some(mount) = sync_root::mount(&args.target)?
+        if !args.target.contains([':', '/', '\\', '!'])
+            && let Some(mount) = lookup(&args.target)?
             && let Some(source) = &mount.source
         {
+            check_name_case(&args.target, &mount.name)?;
             let saved = MountConfig {
                 remote: sync_root::describe(source),
                 dir: mount.path.clone(),
@@ -289,6 +323,17 @@ fn resolve(config: &Config, args: &MountArgs) -> anyhow::Result<(String, MountCo
             );
         }
         return Ok((name, saved.clone()));
+    }
+    // Keep old hostname-named mounts, their cached files and queued edits together.
+    // An account-qualified name above takes precedence, including a conflicting one.
+    if args.name.is_none() {
+        let host = remote.destination.rsplit('@').next().unwrap();
+        let legacy_name = default_mount_name(host);
+        if let Some(saved) = config.mounts.get(&legacy_name)
+            && saved.remote == args.target
+        {
+            return Ok((legacy_name, saved.clone()));
+        }
     }
     let dir = match &args.dir {
         Some(dir) => std::path::absolute(dir)?,
@@ -544,13 +589,13 @@ pub fn refresh(name: &str) -> anyhow::Result<()> {
     bail!("no answer from the mount after {REFRESH_WAIT:?}; see its log")
 }
 
-/// `me@build.example.com` → `build.example.com`, safe for a folder and a sync root id.
+/// Keep explicit accounts distinct, safe for a folder and a sync root id.
 fn default_mount_name(destination: &str) -> String {
-    let host = destination.rsplit('@').next().unwrap_or(destination);
-    host.chars()
+    destination
+        .chars()
         .filter(|c| !matches!(c, '[' | ']'))
         .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@') {
                 c
             } else {
                 '-'
@@ -568,12 +613,174 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_names_are_safe_hosts() {
+    fn default_names_keep_accounts_and_are_safe() {
         assert_eq!(
             default_mount_name("me@build.example.com"),
-            "build.example.com"
+            "me@build.example.com"
+        );
+        assert_ne!(
+            default_mount_name("alice@host"),
+            default_mount_name("bob@host")
         );
         assert_eq!(default_mount_name("Dev"), "Dev");
         assert_eq!(default_mount_name("[fe80::1]"), "fe80--1");
+        assert_eq!(default_mount_name("me@[fe80::1]"), "me@fe80--1");
+        assert_eq!(default_mount_name("a+b@host"), "a-b@host");
+        assert_eq!(default_mount_name("a!b@host"), "a-b@host");
+    }
+
+    fn args(target: &str) -> MountArgs {
+        MountArgs {
+            target: target.into(),
+            name: None,
+            dir: Some(r"C:\mount-tests\new".into()),
+            refresh_every: None,
+            ssh: SshOptions::default(),
+            writable: None,
+        }
+    }
+
+    fn saved(remote: &str) -> MountConfig {
+        MountConfig {
+            remote: remote.into(),
+            dir: r"C:\mount-tests\saved".into(),
+            port: Some(2222),
+            ssh: Some("custom-ssh.exe".into()),
+            options: vec!["UserKnownHostsFile=known_hosts".into()],
+            refresh_every: Some(10),
+            writable: false,
+        }
+    }
+
+    fn resolve_saved(config: &Config, args: &MountArgs) -> anyhow::Result<(String, MountConfig)> {
+        resolve_with(config, args, |_| Ok(None))
+    }
+
+    #[test]
+    fn new_accounts_get_separate_names_and_remote_paths() {
+        let config = Config::default();
+        for user in ["alice", "bob"] {
+            let target = format!("{user}@host:/data");
+            let (name, mount) = resolve_saved(&config, &args(&target)).unwrap();
+            assert_eq!(name, format!("{user}@host"));
+            assert_eq!(mount.remote, target);
+            assert!(mount.writable);
+        }
+    }
+
+    #[test]
+    fn default_folder_uses_the_account_name() {
+        let mut request = args("alice@host:/data");
+        request.dir = None;
+        let (name, mount) = resolve_saved(&Config::default(), &request).unwrap();
+        assert_eq!(name, "alice@host");
+        assert_eq!(mount.dir, sync_root::default_path("alice@host").unwrap());
+    }
+
+    #[test]
+    fn exact_saved_account_name_resumes_its_saved_path_and_options() {
+        let mut config = Config::default();
+        let mount = saved("alice@host:/data");
+        config.mounts.insert("alice@host".into(), mount.clone());
+        let (name, resumed) = resolve_saved(&config, &args("alice@host")).unwrap();
+        assert_eq!(name, "alice@host");
+        assert_eq!(resumed, mount);
+    }
+
+    #[test]
+    fn legacy_mount_is_reused_only_for_the_exact_remote() {
+        let mut config = Config::default();
+        let mount = saved("alice@host:/data");
+        config.mounts.insert("host".into(), mount.clone());
+        let (name, resumed) = resolve_saved(&config, &args(&mount.remote)).unwrap();
+        assert_eq!(name, "host");
+        assert_eq!(resumed, mount);
+        assert_eq!(resolve_saved(&config, &args("host")).unwrap().1, mount);
+        for remote in ["bob@host:/data", "alice@host:/other"] {
+            let (name, new) = resolve_saved(&config, &args(remote)).unwrap();
+            assert_ne!(name, "host");
+            assert_eq!(new.remote, remote);
+        }
+    }
+
+    #[test]
+    fn account_qualified_mount_takes_precedence_over_legacy() {
+        let mut config = Config::default();
+        config
+            .mounts
+            .insert("host".into(), saved("alice@host:/data"));
+        let mut account = saved("alice@host:/data");
+        account.dir = r"C:\mount-tests\account".into();
+        config.mounts.insert("alice@host".into(), account.clone());
+        assert_eq!(
+            resolve_saved(&config, &args("alice@host:/data")).unwrap(),
+            ("alice@host".into(), account)
+        );
+        config.mounts.get_mut("alice@host").unwrap().remote = "alice@host:/other".into();
+        assert!(resolve_saved(&config, &args("alice@host:/data")).is_err());
+    }
+
+    #[test]
+    fn explicit_name_bypasses_legacy_and_saved_target_lookup() {
+        let mut config = Config::default();
+        config.mounts.insert("host".into(), saved("host:/data"));
+        let mut request = args("host");
+        request.name = Some("second".into());
+        let (name, mount) = resolve_saved(&config, &request).unwrap();
+        assert_eq!(name, "second");
+        assert_eq!(mount.remote, "host");
+        request.name = Some("host".into());
+        assert!(resolve_saved(&config, &request).is_err());
+    }
+
+    #[test]
+    fn case_and_sanitization_collisions_are_rejected() {
+        let mut config = Config::default();
+        config
+            .mounts
+            .insert("alice@host".into(), saved("alice@host:/data"));
+        let error = resolve_saved(&config, &args("Alice@host:/data")).unwrap_err();
+        assert!(error.to_string().contains("differs only in case"));
+        config
+            .mounts
+            .insert("a-b@host".into(), saved("a+b@host:/data"));
+        let error = resolve_saved(&config, &args("a-b@host:/data")).unwrap_err();
+        assert!(error.to_string().contains("pick another --name"));
+    }
+
+    #[test]
+    fn registered_account_names_are_adopted_without_enabling_writes() {
+        let (name, mount) = resolve_with(&Config::default(), &args("alice@host"), |_| {
+            Ok(Some(sync_root::Mount {
+                name: "alice@host".into(),
+                path: r"C:\mount-tests\registered".into(),
+                source: Some(MountSource {
+                    destination: "alice@host".into(),
+                    remote_root: b"/data".to_vec(),
+                }),
+            }))
+        })
+        .unwrap();
+        assert_eq!(name, "alice@host");
+        assert_eq!(mount.remote, "alice@host:/data");
+        assert!(!mount.writable);
+    }
+
+    #[test]
+    fn registry_only_case_collision_is_rejected_before_runtime_files() {
+        for target in ["Alice@host", "Alice@host:/data"] {
+            let error = resolve_with(&Config::default(), &args(target), |_| {
+                Ok(Some(sync_root::Mount {
+                    name: "alice@host".into(),
+                    path: r"C:\mount-tests\registered".into(),
+                    source: Some(MountSource {
+                        destination: "alice@host".into(),
+                        remote_root: b"/data".to_vec(),
+                    }),
+                }))
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("differs only in case"));
+        }
     }
 }
