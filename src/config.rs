@@ -6,7 +6,8 @@
 //! - `run\<name>.lock`: held open by a running mount, so there is only one per name and `list`
 //!   can tell it is running.
 //! - `run\<name>.refresh`: a request from `lazy-sshfs refresh`; the mount removes it and writes
-//!   `<name>.refreshed` with the outcome.
+//!   `<name>.refreshed-<token>` with the outcome (`.refreshed` for legacy clients).
+//! - `run\<name>.instance`: the unique named stop event for the current provider process.
 
 use std::{
     collections::BTreeMap,
@@ -123,26 +124,52 @@ fn is_sharing_violation(e: &io::Error) -> bool {
 }
 
 /// Asks the running mount to refresh.
-pub fn request_refresh(name: &str) -> anyhow::Result<()> {
+pub fn request_refresh(name: &str, token: &str) -> anyhow::Result<()> {
     let path = run_file(name, "refresh")?;
-    _ = fs::remove_file(run_file(name, "refreshed")?);
-    fs::write(&path, b"").with_context(|| format!("writing {}", path.display()))
+    _ = fs::remove_file(refresh_report_path(name, token)?);
+    let tmp = run_file(
+        name,
+        &format!("refresh-{}.pending", crate::runtime::token()),
+    )?;
+    fs::write(&tmp, token)?;
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(tmp);
+        return Err(e).with_context(|| format!("writing {}", path.display()));
+    }
+    Ok(())
 }
 
 /// For the mount: whether a refresh was asked for (and the request taken).
-pub fn take_refresh_request(name: &str) -> bool {
-    run_file(name, "refresh").is_ok_and(|path| fs::remove_file(path).is_ok())
+pub fn take_refresh_request(name: &str) -> Option<String> {
+    let path = run_file(name, "refresh").ok()?;
+    let token = fs::read_to_string(&path).ok()?;
+    fs::remove_file(path).ok()?;
+    if !token.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        return None;
+    }
+    Some(token)
 }
 
-pub fn report_refresh(name: &str, outcome: &str) {
-    if let Ok(path) = run_file(name, "refreshed") {
-        _ = fs::write(path, outcome);
+fn refresh_report_path(name: &str, token: &str) -> anyhow::Result<PathBuf> {
+    if token.is_empty() {
+        run_file(name, "refreshed")
+    } else {
+        run_file(name, &format!("refreshed-{token}"))
+    }
+}
+
+pub fn report_refresh(name: &str, token: &str, outcome: &str) {
+    if let Ok(path) = refresh_report_path(name, token) {
+        let tmp = path.with_extension(format!("{}.tmp", crate::runtime::token()));
+        if fs::write(&tmp, outcome).is_ok() {
+            _ = fs::rename(tmp, path);
+        }
     }
 }
 
 /// For `refresh`: the outcome, once the mount has written it.
-pub fn take_refresh_report(name: &str) -> Option<String> {
-    let path = run_file(name, "refreshed").ok()?;
+pub fn take_refresh_report(name: &str, token: &str) -> Option<String> {
+    let path = refresh_report_path(name, token).ok()?;
     let outcome = fs::read_to_string(&path).ok()?;
     _ = fs::remove_file(path);
     Some(outcome)

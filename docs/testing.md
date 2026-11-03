@@ -41,6 +41,21 @@ Unit tests exercise packet limits, pipelined write failures, close failures, una
 atomic replacement, lost commit replies, legacy mount modes, and SQLite transaction recovery.
 `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` are also checked.
 
+`tests/tray.rs` checks default desktop launch, per-state-directory singleton isolation,
+native window cleanup, icon recovery after a simulated taskbar recreation, and failed
+background starts without an SSH fixture. It briefly creates test-owned tray icons and
+requires an interactive Windows desktop with Explorer running.
+The native check verifies DPI awareness and popup alignment with the actual tray icon for
+both right-click and keyboard activation, including on a scaled display. With the SSH fixture it
+also checks two background mounts, unchanged saved configuration, refresh/sync, continued
+file access after tray exit and reopening, concurrent sync clients, and graceful Stop with
+an open writer followed by restart and upload recovery. All state and mounts remain isolated.
+
+For a visual smoke check, open the tray menu with the mouse and keyboard, inspect status,
+start/stop a saved mount, open its folder and log, and exit/reopen the tray while reading
+files. Restart Explorer to verify automatic icon recovery. Verify that tray starts and SSH
+reconnects have no console windows, and that foreground mounts still accept SSH prompts.
+
 ## A local server in WSL
 
 Any Linux distro under WSL works. As root in the distro:

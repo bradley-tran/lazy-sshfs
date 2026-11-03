@@ -3,6 +3,7 @@
 
 use std::{
     io,
+    os::windows::process::CommandExt,
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{Arc, RwLock},
@@ -53,6 +54,8 @@ pub struct SshOptions {
     pub verbose: bool,
     /// Extra `-o` options for ssh, e.g. `UserKnownHostsFile=...`.
     pub options: Vec<String>,
+    /// No console or authentication prompts for a tray-started provider.
+    pub background: bool,
 }
 
 /// An SFTP session over a running `ssh.exe`; dropping it ends the process.
@@ -63,41 +66,14 @@ pub struct Session {
 
 impl Session {
     pub fn connect(destination: &str, opts: &SshOptions) -> anyhow::Result<Self> {
-        let program = opts.program.clone().unwrap_or_else(|| {
-            let system = PathBuf::from(SYSTEM_SSH);
-            if system.exists() {
-                system
-            } else {
-                PathBuf::from("ssh")
-            }
-        });
-        let mut cmd = Command::new(&program);
-        // ssh keeps the first value it sees for an option, so the user's go before ours.
-        for option in &opts.options {
-            cmd.arg(format!("-o{option}"));
+        let mut cmd = ssh_command(destination, opts);
+        if opts.background {
+            cmd.stderr(Stdio::from(crate::logging::stderr_file()?));
         }
-        // As sshfs: no X11 or agent forwarding, no port forwards from config, no tty, and
-        // keepalives so a dead link is noticed instead of hanging. A bounded connect so a
-        // reconnect attempt can't stall for minutes.
-        cmd.args(["-x", "-a", "-T", "-oClearAllForwardings=yes"])
-            .args(["-oServerAliveInterval=15", "-oServerAliveCountMax=3"])
-            .arg("-oConnectTimeout=15");
-        if let Some(port) = opts.port {
-            cmd.arg("-p").arg(port.to_string());
-        }
-        if opts.verbose {
-            cmd.arg("-v");
-        }
-        // `--` so a destination starting with `-` can't be taken as an option.
-        cmd.args(["-s", "--", destination, "sftp"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            // ssh's prompts and errors go straight to the user's console.
-            .stderr(Stdio::inherit());
-
+        let program = cmd.get_program().to_owned();
         let mut child = cmd
             .spawn()
-            .map_err(|e| anyhow::anyhow!("starting {}: {e}", program.display()))?;
+            .map_err(|e| anyhow::anyhow!("starting {}: {e}", program.to_string_lossy()))?;
         let stdout = child.stdout.take().expect("stdout is piped");
         let stdin = child.stdin.take().expect("stdin is piped");
         match Sftp::new(stdout, stdin) {
@@ -105,6 +81,47 @@ impl Session {
             Err(e) => Err(handshake_error(&mut child, e)),
         }
     }
+}
+
+fn ssh_command(destination: &str, opts: &SshOptions) -> Command {
+    let program = opts.program.clone().unwrap_or_else(|| {
+        let system = PathBuf::from(SYSTEM_SSH);
+        if system.exists() {
+            system
+        } else {
+            PathBuf::from("ssh")
+        }
+    });
+    let mut cmd = Command::new(&program);
+    if opts.background {
+        // OpenSSH takes the first value, including when saved options say BatchMode=no.
+        cmd.arg("-oBatchMode=yes");
+        cmd.creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
+    }
+    // ssh keeps the first value it sees for an option, so the user's go before ours.
+    for option in &opts.options {
+        cmd.arg(format!("-o{option}"));
+    }
+    // As sshfs: no X11 or agent forwarding, no port forwards from config, no tty, and
+    // keepalives so a dead link is noticed instead of hanging. A bounded connect so a
+    // reconnect attempt can't stall for minutes.
+    cmd.args(["-x", "-a", "-T", "-oClearAllForwardings=yes"])
+        .args(["-oServerAliveInterval=15", "-oServerAliveCountMax=3"])
+        .arg("-oConnectTimeout=15");
+    if let Some(port) = opts.port {
+        cmd.arg("-p").arg(port.to_string());
+    }
+    if opts.verbose {
+        cmd.arg("-v");
+    }
+    // `--` so a destination starting with `-` can't be taken as an option.
+    cmd.args(["-s", "--", destination, "sftp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        // ssh's prompts and errors go straight to the user's console.
+        .stderr(Stdio::inherit());
+
+    cmd
 }
 
 impl Drop for Session {
@@ -165,6 +182,27 @@ fn handshake_error(child: &mut Child, e: sftp::Error) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_authentication_policy_precedes_saved_overrides() {
+        let mut options = SshOptions {
+            background: true,
+            options: vec!["BatchMode=no".into(), "Port=2222".into()],
+            ..Default::default()
+        };
+        let command = ssh_command("dev", &options);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &args[..3],
+            ["-oBatchMode=yes", "-oBatchMode=no", "-oPort=2222"]
+        );
+        options.background = false;
+        let command = ssh_command("dev", &options);
+        assert_eq!(command.get_args().next().unwrap(), "-oBatchMode=no");
+    }
 
     fn parse(spec: &str) -> (String, String) {
         let r = Remote::parse(spec).unwrap();

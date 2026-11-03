@@ -5,9 +5,11 @@ mod identity;
 mod mounts;
 mod names;
 mod provider;
+mod runtime;
 mod sftp;
 mod sync_root;
 mod transport;
+mod tray;
 mod writeback;
 
 use std::{
@@ -29,7 +31,7 @@ use transport::{Remote, Session, SshOptions};
 #[command(version)]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 
     /// ssh.exe to run (default: Windows' OpenSSH).
     #[arg(long, global = true)]
@@ -50,6 +52,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Manage saved mounts from the notification area (also the default without arguments).
+    Tray,
+    /// Stop a provider, retaining its cached files and queued changes.
+    Stop { name: String },
+    #[command(name = "__mount", hide = true)]
+    BackgroundMount { name: String },
     /// Show a remote directory in Explorer until Ctrl+C. Files download when opened.
     ///
     /// The mount is saved: next time `mount <name>` is enough. Options given again (-p, -o,
@@ -122,7 +130,10 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let cli = Cli::parse();
+    let background = matches!(cli.command, Some(Command::BackgroundMount { .. }));
+    let tray_mode = matches!(cli.command, None | Some(Command::Tray));
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         // Output piped into something like `head` that stopped reading.
         Err(e)
@@ -132,20 +143,33 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("lazy-sshfs: {e:#}");
+            if tray_mode {
+                tray::show_error(&format!("{e:#}"));
+            } else if background {
+                log!("!! {e:#}");
+                // The manager captures startup errors; after tray exit this pipe can be closed.
+                let _ = writeln!(io::stderr(), "{e:#}");
+            } else {
+                eprintln!("lazy-sshfs: {e:#}");
+            }
             ExitCode::FAILURE
         }
     }
 }
 
 fn run(cli: Cli) -> anyhow::Result<()> {
+    let command = cli.command.unwrap_or(Command::Tray);
     let opts = SshOptions {
         program: cli.ssh,
         port: cli.port,
         verbose: cli.verbose,
         options: cli.ssh_options,
+        background: false,
     };
-    let remote = match &cli.command {
+    let remote = match &command {
+        Command::Tray => return tray::run(),
+        Command::Stop { name } => return mounts::stop(name),
+        Command::BackgroundMount { name } => return mounts::mount_background(name),
         Command::Mount {
             target,
             name,
@@ -199,7 +223,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         }
     };
 
-    match cli.command {
+    match command {
         Command::Ls { long, .. } => ls(sftp, &path, long),
         Command::Stat { .. } => stat(sftp, &path),
         Command::Cat {
@@ -215,7 +239,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         | Command::Refresh { .. } => {
             unreachable!()
         }
-        Command::Status { .. } | Command::Sync { .. } => {
+        Command::Status { .. }
+        | Command::Sync { .. }
+        | Command::Tray
+        | Command::Stop { .. }
+        | Command::BackgroundMount { .. } => {
             unreachable!()
         }
     }
@@ -353,4 +381,38 @@ fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
 
 fn show(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_launch_and_explicit_tray_parse_without_changing_commands() {
+        assert!(
+            Cli::try_parse_from(["lazy-sshfs"])
+                .unwrap()
+                .command
+                .is_none()
+        );
+        assert!(matches!(
+            Cli::try_parse_from(["lazy-sshfs", "tray"]).unwrap().command,
+            Some(Command::Tray)
+        ));
+        assert!(
+            matches!(Cli::try_parse_from(["lazy-sshfs", "stop", "dev"]).unwrap().command, Some(Command::Stop { name }) if name == "dev")
+        );
+        assert!(matches!(
+            Cli::try_parse_from(["lazy-sshfs", "mount", "dev"])
+                .unwrap()
+                .command,
+            Some(Command::Mount { .. })
+        ));
+        let help = Cli::try_parse_from(["lazy-sshfs", "--help"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(help.contains("tray") && help.contains("stop"));
+        assert!(!help.contains("__mount"));
+    }
 }

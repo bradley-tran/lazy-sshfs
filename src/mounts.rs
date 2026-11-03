@@ -1,4 +1,4 @@
-//! The `mount`, `unmount`, `list` and `refresh` commands.
+//! Mount lifecycle, snapshots, and controls shared by the CLI and tray manager.
 
 use std::{
     collections::BTreeSet,
@@ -18,6 +18,7 @@ use crate::{
     config::{self, Config, MountConfig, MountLock},
     logging,
     provider::Provider,
+    runtime::{self, Instance, StopTarget},
     sftp::FileType,
     sync_root::{self, MountSource},
     transport::{Link, Remote, Session, SshOptions},
@@ -40,8 +41,39 @@ pub struct MountArgs {
 }
 
 pub fn mount(args: MountArgs) -> anyhow::Result<()> {
+    mount_impl(args, false)
+}
+
+pub fn mount_background(name: &str) -> anyhow::Result<()> {
+    config::run_file(name, "instance")?;
+    logging::quiet();
+    mount_impl(
+        MountArgs {
+            target: name.into(),
+            name: None,
+            dir: None,
+            refresh_every: None,
+            ssh: SshOptions::default(),
+            writable: None,
+        },
+        true,
+    )
+}
+
+fn mount_impl(args: MountArgs, background: bool) -> anyhow::Result<()> {
     let mut config = Config::load()?;
-    let (name, mut saved) = resolve(&config, &args)?;
+    let (name, mut saved) = if background {
+        (
+            args.target.clone(),
+            config
+                .mounts
+                .get(&args.target)
+                .context("unknown saved mount")?
+                .clone(),
+        )
+    } else {
+        resolve(&config, &args)?
+    };
     if let Some(writable) = args.writable {
         saved.writable = writable;
     }
@@ -66,6 +98,11 @@ pub fn mount(args: MountArgs) -> anyhow::Result<()> {
     let log_path = config::log_path(&name)?;
     logging::to_file(&log_path).with_context(|| format!("opening {}", log_path.display()))?;
     log!("starting mount {name} (log: {})", log_path.display());
+    let instance = Instance::new(&name)?;
+    let (tx, rx) = mpsc::channel();
+    if !background {
+        ctrlc::set_handler(move || _ = tx.send(()))?;
+    }
 
     let remote = Remote::parse(&saved.remote).map_err(anyhow::Error::msg)?;
     let opts = SshOptions {
@@ -73,8 +110,12 @@ pub fn mount(args: MountArgs) -> anyhow::Result<()> {
         port: saved.port,
         verbose: args.ssh.verbose,
         options: saved.options.clone(),
+        background,
     };
     let session = Session::connect(&remote.destination, &opts)?;
+    if instance.stopping() || rx.try_recv().is_ok() {
+        return Ok(());
+    }
     if saved.writable {
         writeback::require_atomic(&session.sftp)?;
     }
@@ -98,9 +139,14 @@ pub fn mount(args: MountArgs) -> anyhow::Result<()> {
         destination: remote.destination.clone(),
         remote_root: root.clone(),
     };
+    if instance.stopping() || rx.try_recv().is_ok() {
+        return Ok(());
+    }
     sync_root::ensure_registered(&name, &saved.dir, &source)?;
-    config.mounts.insert(name.clone(), saved.clone());
-    config.save()?;
+    if config.mounts.get(&name) != Some(&saved) {
+        config.mounts.insert(name.clone(), saved.clone());
+        config.save()?;
+    }
 
     // M0: without blocking implicit hydration, antivirus scanning our own handles re-downloads
     // files we just freed up.
@@ -123,24 +169,31 @@ pub fn mount(args: MountArgs) -> anyhow::Result<()> {
         saved.dir.display()
     );
 
-    let (tx, rx) = mpsc::channel();
-    ctrlc::set_handler(move || _ = tx.send(()))?;
+    instance.state("connected")?;
     let provider = connection.filter();
     let cancel = AtomicBool::new(false);
     let refreshing = AtomicBool::new(false);
     let syncing = AtomicBool::new(false);
     let every = saved.refresh_every.map(Duration::from_secs);
     thread::scope(|scope| {
+        // Also cancel workers if a runtime-file error unwinds the control loop.
+        struct CancelOnDrop<'a>(&'a AtomicBool);
+        impl Drop for CancelOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let _cancel_on_drop = CancelOnDrop(&cancel);
         let mut reconnect = Reconnect::new();
         let mut next_refresh = every.map(|every| Instant::now() + every);
         loop {
-            if rx.recv_timeout(Duration::from_secs(1)).is_ok() {
+            if rx.recv_timeout(Duration::from_secs(1)).is_ok() || instance.stopping() {
                 cancel.store(true, Ordering::Relaxed);
                 log!("stopping; downloaded files stay available offline");
                 if let Some(w) = &provider.writeback {
                     w.connected(false);
                 }
-                let _ = std::fs::write(config::run_file(&name, "connection")?, "stopped");
+                instance.state("stopping")?;
                 return Ok(());
             }
             reconnect.tick(provider.link());
@@ -155,7 +208,7 @@ pub fn mount(args: MountArgs) -> anyhow::Result<()> {
             };
             let path = config::run_file(&name, "connection")?;
             if std::fs::read_to_string(&path).ok().as_deref() != Some(state) {
-                std::fs::write(path, state)?;
+                instance.state(state)?;
             }
             if !syncing.load(Ordering::Relaxed) {
                 let request = config::run_file(&name, "sync")?;
@@ -230,7 +283,7 @@ pub fn mount(args: MountArgs) -> anyhow::Result<()> {
             }
             let requested = config::take_refresh_request(&name);
             let due = next_refresh.is_some_and(|at| Instant::now() >= at);
-            if !(requested || due) {
+            if !(requested.is_some() || due) {
                 continue;
             }
             next_refresh = every.map(|every| Instant::now() + every);
@@ -243,8 +296,8 @@ pub fn mount(args: MountArgs) -> anyhow::Result<()> {
                     Err(e) => format!("refresh failed: {e:#}"),
                 };
                 log!("refresh: {outcome}");
-                if requested {
-                    config::report_refresh(name, &outcome);
+                if let Some(token) = requested {
+                    config::report_refresh(name, &token, &outcome);
                 }
                 refreshing.store(false, Ordering::Relaxed);
             });
@@ -493,21 +546,14 @@ pub fn list() -> anyhow::Result<()> {
 pub fn status(name: &str) -> anyhow::Result<()> {
     let config = Config::load()?;
     let saved = config.mounts.get(name).context("unknown saved mount")?;
-    let state = writeback::status(name)?;
-    let connection = if MountLock::is_held(name) {
-        std::fs::read_to_string(config::run_file(name, "connection")?).unwrap_or_else(|_| {
-            if state.connected {
-                "connected".into()
-            } else {
-                "starting".into()
-            }
-        })
-    } else {
-        "stopped".into()
-    };
+    let state = snapshot(name, saved);
+    if let Some(error) = &state.status_error {
+        bail!("{error}");
+    }
     println!(
-        "{name}: {}, {connection}, {} pending, {} errors",
+        "{name}: {}, {}, {} pending, {} errors",
         if saved.writable { "write" } else { "read-only" },
+        state.connection,
         state.pending,
         state.errors.len()
     );
@@ -518,6 +564,12 @@ pub fn status(name: &str) -> anyhow::Result<()> {
 }
 
 pub fn sync(name: &str) -> anyhow::Result<()> {
+    println!("{}", synchronize(name)?);
+    Ok(())
+}
+
+pub fn synchronize(name: &str) -> anyhow::Result<String> {
+    let _client = runtime::operation_lock(name, "sync")?;
     let config = Config::load()?;
     let saved = config.mounts.get(name).context("unknown saved mount")?;
     if !saved.writable {
@@ -556,8 +608,7 @@ pub fn sync(name: &str) -> anyhow::Result<()> {
             if let Some(error) = outcome.strip_prefix("error: ") {
                 bail!("{error}");
             }
-            println!("{outcome}");
-            return Ok(());
+            return Ok(outcome);
         }
         if !MountLock::is_held(name) {
             bail!("mount stopped; pending changes were retained");
@@ -570,16 +621,30 @@ pub fn sync(name: &str) -> anyhow::Result<()> {
 }
 
 pub fn refresh(name: &str) -> anyhow::Result<()> {
+    eprintln!("refreshing {name}...");
+    println!("{}", refresh_mount(name)?);
+    Ok(())
+}
+
+pub fn refresh_mount(name: &str) -> anyhow::Result<String> {
+    let _client = runtime::operation_lock(name, "refresh")?;
     if !MountLock::is_held(name) {
         bail!("mount {name:?} is not running; start it with `lazy-sshfs mount {name}`");
     }
-    config::request_refresh(name)?;
-    eprintln!("refreshing {name}...");
+    // Providers predating instance controls still use the original report filename.
+    let token = if config::run_file(name, "instance")?.exists() {
+        runtime::token()
+    } else {
+        String::new()
+    };
+    config::request_refresh(name, &token)?;
     let deadline = Instant::now() + REFRESH_WAIT;
     while Instant::now() < deadline {
-        if let Some(outcome) = config::take_refresh_report(name) {
-            println!("{outcome}");
-            return Ok(());
+        if let Some(outcome) = config::take_refresh_report(name, &token) {
+            if outcome.starts_with("refresh failed:") {
+                bail!("{outcome}");
+            }
+            return Ok(outcome);
         }
         if !MountLock::is_held(name) {
             bail!("the mount stopped before the refresh finished");
@@ -587,6 +652,78 @@ pub fn refresh(name: &str) -> anyhow::Result<()> {
         thread::sleep(Duration::from_millis(200));
     }
     bail!("no answer from the mount after {REFRESH_WAIT:?}; see its log")
+}
+
+pub fn stop(name: &str) -> anyhow::Result<()> {
+    if !MountLock::is_held(name) {
+        bail!("mount {name:?} is not running");
+    }
+    let target = StopTarget::open(name)?;
+    target.signal()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !target.finished() {
+        if !MountLock::is_held(name) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "stop timed out; provider may still be stopping; cached files and pending changes were retained"
+            );
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub struct MountSnapshot {
+    pub name: String,
+    pub saved: MountConfig,
+    pub running: bool,
+    pub connection: String,
+    pub pending: usize,
+    pub errors: Vec<String>,
+    pub status_error: Option<String>,
+}
+
+pub fn snapshots() -> anyhow::Result<Vec<MountSnapshot>> {
+    Ok(Config::load()?
+        .mounts
+        .iter()
+        .map(|(name, saved)| snapshot(name, saved))
+        .collect())
+}
+
+fn snapshot(name: &str, saved: &MountConfig) -> MountSnapshot {
+    let running = MountLock::is_held(name);
+    let (status, status_error) = match writeback::status(name) {
+        Ok(status) => (status, None),
+        Err(e) => (writeback::Status::default(), Some(format!("{e:#}"))),
+    };
+    let connection = if running {
+        config::run_file(name, "connection")
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_else(|| {
+                if status.connected {
+                    "connected"
+                } else {
+                    "starting"
+                }
+                .into()
+            })
+    } else {
+        "stopped".into()
+    };
+    MountSnapshot {
+        name: name.into(),
+        saved: saved.clone(),
+        running,
+        connection,
+        pending: status.pending,
+        errors: status.errors,
+        status_error,
+    }
 }
 
 /// Keep explicit accounts distinct, safe for a folder and a sync root id.

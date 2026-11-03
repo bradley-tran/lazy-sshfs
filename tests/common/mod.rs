@@ -376,6 +376,58 @@ impl<'a> Mount<'a> {
         self.child.as_ref().expect("running").id()
     }
 
+    pub fn stop(&mut self) {
+        stdout(&self.cli(&["stop", &self.name]));
+        if let Some(mut child) = self.child.take() {
+            wait_for(
+                "provider to exit after stop",
+                Duration::from_secs(5),
+                || child.try_wait().unwrap().is_some(),
+            );
+        }
+    }
+
+    /// The same saved-only worker used by the tray, without a console window.
+    pub fn start_background(&mut self) {
+        use std::os::windows::process::CommandExt;
+        assert!(self.child.is_none());
+        let console = fs::File::create(&self.console).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_lazy-sshfs"))
+            .env("LAZY_SSHFS_STATE_DIR", &self.state)
+            .args(["__mount", &self.name])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(console)
+            .spawn()
+            .unwrap();
+        let identity = format!("Local\\lazy-sshfs-stop-{}-", child.id());
+        wait_for(
+            "background provider readiness",
+            Duration::from_secs(30),
+            || {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "background start failed: {}",
+                    self.console()
+                );
+                fs::read_to_string(
+                    self.state
+                        .join("run")
+                        .join(format!("{}.instance", self.name)),
+                )
+                .is_ok_and(|s| s.starts_with(&identity))
+                    && fs::read_to_string(
+                        self.state
+                            .join("run")
+                            .join(format!("{}.connection", self.name)),
+                    )
+                    .is_ok_and(|s| s == "connected")
+            },
+        );
+        self.child = Some(child);
+    }
+
     /// Stops the mount process, like a crash (Ctrl+C can't be sent to it).
     pub fn kill(&mut self) {
         if let Some(mut child) = self.child.take() {

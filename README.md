@@ -13,11 +13,28 @@ lazy-sshfs mount myserver              # later: mounts the saved mount again
 lazy-sshfs refresh myserver            # pick up server changes (while it runs)
 lazy-sshfs status myserver             # mode, connection, pending changes and errors
 lazy-sshfs sync myserver               # rescan and wait for pending uploads
+lazy-sshfs stop myserver               # stop the provider; keep cached files and queued changes
 lazy-sshfs mount myserver --read-only  # disable remote writes, saved for next time
 lazy-sshfs mount myserver --write      # enable writes on an existing mount
 lazy-sshfs list                        # mounts, and whether they are running
 lazy-sshfs unmount myserver            # removes the mount and deletes its local folder
 ```
+
+Run `lazy-sshfs` without arguments (or `lazy-sshfs tray`) to open the Windows tray manager.
+Its menu lists saved mounts and offers Start/Stop, Status, Open folder, Refresh, Sync, and
+View log. Mounts start only when selected. **Exit tray leaves running mounts active**;
+reopen the manager to control them again. Only one manager runs per state directory.
+
+Create and edit mounts through the CLI first. Tray starts run without a console and require
+an accepted host key and a usable SSH key or agent. If a start fails, the error dialog points
+to the mount log; connect from a terminal to complete authentication or host-key setup.
+Foreground `mount` still supports interactive SSH prompts. Double-clicking this console
+executable may briefly flash a console before the tray appears.
+
+`stop` also works on terminal-started mounts and follows the same cleanup as Ctrl+C. It does
+not wait for pending uploads or remove the mount. If shutdown exceeds 30 seconds it reports
+a timeout and leaves the provider to finish; it never force-kills it. Providers started by
+an older version need Ctrl+C once before they can use this control.
 
 `myserver` can be anything `ssh` accepts, including `~/.ssh/config` aliases and `user@host`.
 The mount goes to `%USERPROFILE%\LazySSHFS\<name>`; `--name` and `--dir` override that. The
