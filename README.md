@@ -83,6 +83,27 @@ touched, and files you changed locally are kept, not overwritten.
 - If the SSH connection drops, the mount reconnects by itself; meanwhile, files not yet
   downloaded fail to open.
 
+## Thumbnails
+
+Images that are only on the server still get thumbnails in Explorer, without being downloaded
+to the mount: they stay online-only and "Free up space" stays freed up. Any format Windows has
+a decoder for works, including those added by extensions from the Microsoft Store.
+
+- A thumbnail reads as little as it can. A camera JPEG with an embedded preview at least as big
+  as the thumbnail costs little more than its header. Otherwise the whole image is read, up to
+  64 MiB. Larger files use their embedded preview, however small, or show the icon.
+- The mount has to be running and connected. Otherwise files not yet downloaded show their icon,
+  and thumbnails appear once it's back. Downloaded files always have thumbnails.
+- At most three are read at once per mount, so browsing a folder of photos doesn't hold up opening
+  a file. Each gets 20 seconds.
+- A thumbnail Explorer has cached stays until the file's date changes. To clear them all, use
+  Disk Cleanup → Thumbnails.
+
+`lazy-sshfs-thumbs.exe` does the decoding and has to stay next to `lazy-sshfs.exe`. COM starts it
+when Explorer needs it, and it exits after 10 idle seconds. It is registered for your user when a
+mount starts, so existing mounts get thumbnails the next time they start. Its log is
+`%LOCALAPPDATA%\lazy-sshfs\logs\thumbnails.log`.
+
 ## Writes and recovery
 
 - Edit, create, rename, move within the mount, and delete files and folders normally. Changes
@@ -122,8 +143,8 @@ servers without it provide their normal acknowledged-write durability.
 
 - **"Free up space" / "Always keep on this device" missing.** Restart Explorer (Task Manager →
   Windows Explorer → Restart) after the first mount; it caches sync root registrations.
-- **No thumbnails until a file has been opened once**, because Explorer does not download
-  files to draw them.
+- **Video, PDF and other non-image files show their icon until opened once.** Images have
+  thumbnails while online-only; see [Thumbnails](#thumbnails).
 - **Folder sizes in Properties count only folders already opened.**
 - **A file changed on the server fails to open once.** The first open notices the change and
   fails; the placeholder is then updated, and opening it again gets the new version.

@@ -14,6 +14,18 @@ Measured on Win11 26300 with examples/m0_spike.rs (fake in-memory provider), clo
 - Explorer thumbnails and the preview pane do NOT hydrate placeholders (no thumbnail until opened once); folder Properties does not trigger population (sizes under-count).
 - The state watcher delivers the same pin change 2-3 times; concurrent dehydrates then fail with 0x80070322 (in use). Dedupe/serialize pin handling per path.
 
+## Thumbnail handlers
+
+Measured on Win11 26300 with examples/thumbs_spike.rs and the M0 provider, unelevated:
+
+- Windows documents the thumbnail handler only for packaged apps (`desktop3:ThumbnailProviderHandler`). Unpackaged, `ThumbnailProvider = {CLSID}` under `HKLM\...\Explorer\SyncRootManager\<id>` works: the user owns that key, so no elevation is needed, and it goes away with the root's registration. The class can be per-user (HKCU) and an out-of-process `LocalServer32`, with `IInitializeWithItem`. Explorer picks up a new value without a restart.
+- Explorer asks the handler about every placeholder in the root, hydrated or not, whatever its type (`.txt` and `.exe` too). Not folders, and not plain non-placeholder files in the root. So a handler has to serve hydrated files too, or video and photo thumbnails regress.
+- Binding the shell's thumbnail handler to a placeholder comes back to our handler, so hydrated files are passed to the type's handler directly: `AssocQueryString(ASSOCSTR_SHELLEXTENSION)` then `CoCreateInstance`. Photos take `IInitializeWithStream`, MP4 only `IInitializeWithItem`. Most types have none.
+- A failed extraction falls back to the type's icon and isn't cached: every request reaches the handler until one succeeds. Plain `E_FAIL` is enough.
+- `FILE_FLAG_OPEN_NO_RECALL` does not stop hydration: a read through such a handle fetched the whole file. CreateFile alone didn't fetch in that test, but AV can on open (see above), so don't open a dehydrated file for data at all; `GetFileAttributesW` doesn't open it.
+- A running COM server locks its exe, so `cargo build` fails with LNK1104 until it exits. Hence the helper's short idle exit.
+- Requests arrive concurrently, from several threads. WIC combines a flip with a rotation by flipping first, so EXIF 5 and 7 are not what the obvious pairing suggests.
+
 ## Findings during development
 
 - Unregistering a root that is still connected fails with 0x8007017C (ERROR_CLOUD_FILE_INVALID_REQUEST) and leaves it intact. `attrib +P` on a folder does not mark its children, so the provider hydrates a pinned folder's tree itself. SyncRootId::to_components panics on OneDrive's id (extra `!`); parse ids manually. wmic is absent on this machine; use Get-CimInstance.

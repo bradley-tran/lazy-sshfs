@@ -8,6 +8,8 @@ mod provider;
 mod runtime;
 mod sftp;
 mod sync_root;
+#[allow(dead_code)] // shared with the helper, which uses the client half
+mod thumbs_protocol;
 mod transport;
 mod tray;
 mod writeback;

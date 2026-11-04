@@ -1,6 +1,6 @@
 # Integration tests
 
-`tests/cli.rs`, `tests/mount.rs`, and `tests/writeback.rs` run the real `lazy-sshfs.exe` against an SSH server and
+`tests/cli.rs`, `tests/mount.rs`, `tests/thumbnails.rs`, and `tests/writeback.rs` run the real `lazy-sshfs.exe` against an SSH server and
 check the results through the file system, as any Windows app would see them. Without a
 server configured they skip (and pass), so plain `cargo test` always works.
 
@@ -40,6 +40,18 @@ skip those relay tests. Use an OpenSSH server for writable tests.
 Unit tests exercise packet limits, pipelined write failures, close failures, unavailable
 atomic replacement, lost commit replies, legacy mount modes, and SQLite transaction recovery.
 `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` are also checked.
+
+`tests/thumbnails.rs` asks for thumbnails through the shell API Explorer uses and checks their
+colours, that files stay dehydrated, renamed and mapped names, local edits, bad and huge files,
+and a stopped mount. Unit tests in the helper cover EXIF orientation, previews, and how little of
+a file gets read. Mounts share one per-user COM class, so after running the tests it may point at
+`target\debug` until a mount starts or the last one is unmounted. Rebuilding within 10 seconds of a
+thumbnail can fail with LNK1104, while the helper is still running.
+
+For a visual check, open a mount's folder of photos at large icons, including a phone's portrait
+shot (orientation) and a transparent PNG. No console should flash, files should keep their cloud
+badge, and opening a file while thumbnails load should stay quick. To retest, clear the cache with
+Disk Cleanup → Thumbnails.
 
 `tests/tray.rs` checks default desktop launch, per-state-directory singleton isolation,
 native window cleanup, icon recovery after a simulated taskbar recreation, and failed

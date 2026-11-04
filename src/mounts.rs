@@ -184,6 +184,10 @@ fn mount_impl(args: MountArgs, background: bool) -> anyhow::Result<()> {
             }
         }
         let _cancel_on_drop = CancelOnDrop(&cancel);
+        match sync_root::thumbnail_endpoint(&name) {
+            Ok((pipe, sid)) => provider.serve_thumbnails(scope, pipe, sid, &cancel),
+            Err(e) => log!("!! thumbnails unavailable: {e:#}"),
+        }
         let mut reconnect = Reconnect::new();
         let mut next_refresh = every.map(|every| Instant::now() + every);
         loop {

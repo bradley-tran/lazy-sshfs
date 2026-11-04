@@ -3,6 +3,7 @@
 //! Listing and hydration come from the server; writable mounts journal local mutations.
 
 mod refresh;
+mod thumbnails;
 
 use std::{
     collections::HashSet,

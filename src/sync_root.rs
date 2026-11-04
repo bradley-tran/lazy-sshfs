@@ -5,7 +5,9 @@
 //! and unmounting always wipes the folder.
 
 use std::{
+    ffi::c_void,
     fs,
+    mem::size_of,
     path::{Path, PathBuf},
 };
 
@@ -14,9 +16,18 @@ use cloud_filter::root::{
     HydrationType, PopulationType, SecurityId, SyncRootId, SyncRootIdBuilder, SyncRootInfo,
     active_roots,
 };
+use windows::{
+    Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RegDeleteTreeW, RegSetKeyValueW,
+    },
+    core::{HSTRING, PCWSTR},
+};
+
+use crate::thumbs_protocol::{HANDLER_CLSID, HELPER_EXE, pipe_name, sid_of};
 
 const PROVIDER: &str = "LazySSHFS";
 const ICON: &str = r"%SystemRoot%\system32\imageres.dll,-1043";
+const SYNC_ROOTS: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager";
 
 /// Windows can briefly return NO_MORE_ITEMS while another root is being registered or
 /// a crashed provider is being reattached. Retry read-only lookups, never registration.
@@ -95,6 +106,7 @@ pub fn ensure_registered(name: &str, path: &Path, source: &MountSource) -> anyho
             );
         }
         log!("reusing the existing registration of {}", path.display());
+        register_thumbnails(&id);
         return Ok(());
     }
 
@@ -139,7 +151,66 @@ pub fn ensure_registered(name: &str, path: &Path, source: &MountSource) -> anyho
         );
     }
     log!("registered {} for {}", path.display(), describe(source));
+    register_thumbnails(&id);
     Ok(())
+}
+
+fn class_key() -> String {
+    format!(r"Software\Classes\CLSID\{{{HANDLER_CLSID:?}}}").to_lowercase()
+}
+
+/// Makes the helper this sync root's thumbnail handler. Runs at every start: an existing mount
+/// gets thumbnails this way, and the executable may have moved. Thumbnails aren't worth failing
+/// a mount over, so problems are only logged.
+///
+/// Windows documents this registry value only for packaged apps; `docs/findings.md` has what was
+/// checked. It needs no elevation: the class is per-user and this user owns the root's key.
+fn register_thumbnails(id: &SyncRootId) {
+    let result = (|| {
+        let exe = std::env::current_exe()?.with_file_name(HELPER_EXE);
+        ensure!(exe.exists(), "{} is missing", exe.display());
+        set_string(
+            HKEY_CURRENT_USER,
+            &format!(r"{}\LocalServer32", class_key()),
+            None,
+            &format!("\"{}\"", exe.display()),
+        )
+        .context("registering the handler class")?;
+        set_string(
+            HKEY_LOCAL_MACHINE,
+            &format!(r"{SYNC_ROOTS}\{}", id.to_os_string().to_string_lossy()),
+            Some("ThumbnailProvider"),
+            &format!("{{{HANDLER_CLSID:?}}}").to_lowercase(),
+        )
+        .context("setting the sync root's handler")
+    })();
+    if let Err(e) = result {
+        log!("!! thumbnails unavailable: {e:#}");
+    }
+}
+
+fn set_string(hive: HKEY, key: &str, name: Option<&str>, value: &str) -> anyhow::Result<()> {
+    let data: Vec<u16> = value.encode_utf16().chain([0]).collect();
+    let name = name.map(HSTRING::from);
+    unsafe {
+        RegSetKeyValueW(
+            hive,
+            &HSTRING::from(key),
+            name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr())),
+            REG_SZ.0,
+            Some(data.as_ptr() as *const c_void),
+            (data.len() * size_of::<u16>()) as u32,
+        )
+    }
+    .ok()?;
+    Ok(())
+}
+
+/// The pipe a running mount answers its thumbnail helper on, and the user allowed to use it.
+pub fn thumbnail_endpoint(name: &str) -> anyhow::Result<(String, String)> {
+    let id = id(name)?.to_os_string().to_string_lossy().into_owned();
+    let sid = sid_of(&id).context("sync root id has no SID")?.to_string();
+    Ok((pipe_name(&id), sid))
 }
 
 fn in_app_data(path: &Path) -> bool {
@@ -182,6 +253,10 @@ pub fn unregister(name: &str, saved_dir: Option<&Path>) -> anyhow::Result<Option
             anyhow::Error::new(e).context("unregistering the sync root")
         }
     })?;
+    // The root's handler value went with its key; the shared class goes with the last root.
+    if mounts().is_ok_and(|mounts| mounts.is_empty()) {
+        _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(class_key())) };
+    }
     match path {
         Some(path) if path.exists() => {
             fs::remove_dir_all(&path).with_context(|| format!("deleting {}", path.display()))?;
