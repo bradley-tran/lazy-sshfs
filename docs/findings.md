@@ -32,3 +32,49 @@ Measured on Win11 26300 with examples/thumbs_spike.rs and the M0 provider, unele
 - The in-sync flag is not a reliable "edited locally" signal: an append from Git Bash leaves in_sync=true (PowerShell clears it), but modified_data_size() > 0 in both cases. Unlisted placeholder dirs report state PARTIAL. examples/inspect.rs prints a placeholder's flags.
 - Sync roots whose folder is under AppData (incl. %TEMP%) register and work, but GetCurrentSyncRoots and GetSyncRootInformationForId never report them; Unregister(id) still removes them. mount now refuses AppData folders, and unmount always unregisters by id.
 - Opening a path inside an unpopulated dir populates that dir first; exists() on children inside fetch_placeholders doesn't deadlock. 5000 placeholders ≈ 0.8s in one transfer. Delete/rename denial surfaces as "Permission denied".
+
+## Host-key confirmation echo
+
+Traced against the installed `OpenSSH_for_Windows_9.5p2, LibreSSL 3.8.2` and the
+Windows OpenSSH 9.5 source. Foreground `ssh_command` in `src/transport.rs` pipes
+stdin and stdout for SFTP while the child remains attached to the user's console.
+
+- Host-key confirmation calls `read_passphrase` with `RP_ECHO` in
+  [sshconnect.c](https://github.com/PowerShell/openssh-portable/blob/v9.5.0.0/sshconnect.c#L568-L590),
+  which becomes `RPP_ECHO_ON` in
+  [readpass.c](https://github.com/PowerShell/openssh-portable/blob/v9.5.0.0/readpass.c#L162).
+- The Windows implementation in
+  [win32compat/misc.c](https://github.com/PowerShell/openssh-portable/blob/v9.5.0.0/contrib/win32/win32compat/misc.c#L1137-L1208)
+  displays the prompt with `_cputws` and reads keys with `_getwch`, both using the
+  console directly. It manually echoes characters and backspaces with `wprintf_s`,
+  which writes to stdout. Redirecting stdout therefore hides the echo, even when
+  stdin is the console. Password and passphrase prompts omit the echo flag.
+
+A local probe of those CRT calls in an isolated hidden console produced the
+following results after entering `yes` and flushing stdout:
+
+| stdin | stdout | Echo requested | Console | Captured stdout |
+| --- | --- | --- | --- | --- |
+| Pipe | Pipe | Yes | `probe?` | `yes` |
+| Pipe | Console | Yes | `probe? yes` | — |
+| Console | Pipe | Yes | `probe?` | `yes` |
+| Pipe | Pipe | No | `probe?` | Empty |
+
+This verifies the output routing independently of SSH authentication. The probe
+does not establish when the installed SSH client flushes those bytes into the
+SFTP stream; a handshake failure from echoed input has not been reproduced.
+
+Foreground sessions now use the executable's built-in console askpass handler.
+OpenSSH launches it on a separate response pipe; it reads `CONIN$` and writes the
+prompt and confirmation echo to `CONOUT$`. Only the answer goes to the askpass
+pipe, so SFTP's stdin/stdout remain binary streams. Known host-key questions and
+their retry prompts show input; other prompts keep it hidden. Reading input
+records leaves the console mode and normal Ctrl+C processing intact. Background
+sessions retain BatchMode and never install the handler. An existing `SSH_ASKPASS`
+program or an explicit `SSH_ASKPASS_REQUIRE=never` is respected.
+
+Verified with the installed Windows OpenSSH client against an ephemeral loopback
+handshake: answering `no` was visible, host-key verification failed as requested,
+and command stdout remained empty. No host key was saved and no authentication
+was attempted. The automated console/SFTP fixture in `tests/askpass.rs` also
+verifies acceptance, fingerprint input, retries, secret input, and cancellation.

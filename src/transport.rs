@@ -67,6 +67,7 @@ pub struct Session {
 impl Session {
     pub fn connect(destination: &str, opts: &SshOptions) -> anyhow::Result<Self> {
         let mut cmd = ssh_command(destination, opts);
+        crate::askpass::configure(&mut cmd, opts.background)?;
         if opts.background {
             cmd.stderr(Stdio::from(crate::logging::stderr_file()?));
         }

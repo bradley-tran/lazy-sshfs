@@ -28,8 +28,10 @@ reopen the manager to control them again. Only one manager runs per state direct
 Create and edit mounts through the CLI first. Tray starts run without a console and require
 an accepted host key and a usable SSH key or agent. If a start fails, the error dialog points
 to the mount log; connect from a terminal to complete authentication or host-key setup.
-Foreground `mount` still supports interactive SSH prompts. Double-clicking this console
-executable may briefly flash a console before the tray appears.
+Foreground commands support interactive SSH prompts: host-key confirmation answers are
+visible as you type; passwords and key passphrases stay hidden. Existing `SSH_ASKPASS`
+settings are respected, and `SSH_ASKPASS_REQUIRE=never` disables the built-in prompt handler.
+Double-clicking this console executable may briefly flash a console before the tray appears.
 
 `stop` also works on terminal-started mounts and follows the same cleanup as Ctrl+C. It does
 not wait for pending uploads or remove the mount. If shutdown exceeds 30 seconds it reports
@@ -152,8 +154,3 @@ servers without it provide their normal acknowledged-write durability.
   files already downloaded keep their old content and opened folders don't show new files.
 - **A pending upload is waiting for a file to close.** Close the writing application and run
   `sync`; `status` shows any remaining error. Read-only mounts intentionally retain local edits.
-
-- **Host-key confirmation input is hidden.** When ssh asks "Are you sure you want to continue
-  connecting (yes/no/[fingerprint])?" for a new host, what you type is not echoed. Typing `yes`
-  still works. Plain `ssh` echoes it, so this comes from how lazy-sshfs starts `ssh.exe` (its
-  stdin and stdout are pipes carrying SFTP), not from OpenSSH itself.

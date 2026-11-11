@@ -1,5 +1,6 @@
 #[macro_use]
 mod logging;
+mod askpass;
 mod config;
 mod identity;
 mod mounts;
@@ -132,6 +133,9 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    if let Some(status) = askpass::try_run() {
+        return status;
+    }
     let cli = Cli::parse();
     let background = matches!(cli.command, Some(Command::BackgroundMount { .. }));
     let tray_mode = matches!(cli.command, None | Some(Command::Tray));

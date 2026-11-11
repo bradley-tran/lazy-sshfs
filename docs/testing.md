@@ -41,6 +41,13 @@ Unit tests exercise packet limits, pipelined write failures, close failures, una
 atomic replacement, lost commit replies, legacy mount modes, and SQLite transaction recovery.
 `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` are also checked.
 
+`tests/askpass.rs` runs in its own hidden console, without an SSH server or access
+to the user's SSH state. A subprocess fixture invokes the same askpass contract as
+OpenSSH, then serves an SFTP `stat` response. It checks visible host-key answers,
+retries, fingerprint acceptance, hidden Unicode passwords and key passphrases,
+backspace, rejection, cancellation, unchanged console modes, executable paths with
+spaces, a configured external askpass program, and failure without a console.
+
 `tests/thumbnails.rs` asks for thumbnails through the shell API Explorer uses and checks their
 colours, that files stay dehydrated, renamed and mapped names, local edits, bad and huge files,
 and a stopped mount. Unit tests in the helper cover EXIF orientation, previews, and how little of
